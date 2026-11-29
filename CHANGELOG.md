@@ -37,3 +37,31 @@ Clarifications in `PROTOCOL.md`:
   3.1). The script checks this.
 * Appendix B: the row on `fixtures/` is removed. The `maxMessage` row now gives
   the size of the largest possible route message, about 3 350 bytes.
+
+## 1.2 · 2026-11-29 · protocolVersion 1
+
+Usage settings and the state of the holds can be written over BLE. Everything
+is additive: `protocolVersion` stays 1 (§7.1), old apps and old boards keep
+working. Not yet implemented by firmware or app.
+
+* New capability `configure` (§7.2) and error `303 locked` (§8.3): writing
+  needs a button release at the controller (§9, write protection).
+* New message `0x07 setSettings` (§9.16): `name`, `roles`, `idleTimeoutS`,
+  `ledsOffAfterS`. New message `0x08 setHolds` (§9.17): marks holds as changed,
+  empty or filled.
+* Layout (§5.1): optional field `holdPresent` per position; the grid is only an
+  addressing scheme; `positions[i] = null` means the position does not exist.
+* `settingsRevision` also counts changes made by an app (§5.3). A change of
+  colours or holds switches the wall off, a change of name or timeouts does not.
+* §5.4: a route is missing (hold gone or position empty), possibly outdated or
+  ok; missing wins.
+* §0 principle 4 clarified: the controller may keep frames in chain order
+  internally if they are bound to `settingsRevision`.
+* Clarifications: unconfigured board (§2.2, §9.4), `reset` paging (§9.10),
+  token rules and check order (§8.5, §9.12–9.14), strict JSON and control
+  characters (§3), `setLeds` without payload (§9.7), `xferBegin` with
+  `offset = size` (§6.4), abort reason `readError` (§9.15), disconnect reason
+  `setupMode` (§9.6), `105` timing (§4.6), timeouts of the new messages (§8.4).
+* `fixtures/`: 16 new files and `layout.holdEmpty.json`, three new
+  `derived/route-warnings/` cases, `configure` in `describe`.
+  `tools/generate_fixtures.py` checks them (59 checks).

@@ -136,6 +136,7 @@ Board values used throughout:
 | `layout.json` | the wall **before any hold change**: holdsRevision 0, `holdChanges` all 0 |
 | `layout.holdChanges.json` | the **current** wall, holdsRevision 5. Same `positions` and `ledMap` as `layout.json`. `holdChanges`: c8 r3 = 5, c5 r6 = 5, c6 r2 = 4, c2 r10 = 3, all others 0. **This is the layout resource of the board:** `size` and `sha256` in `getSettings`, and in `xferBegin` for `layout`. |
 | `layout.holdRemoved.json` | like `layout.holdChanges.json`, but the hold at c6 r2 (chain index 30) is removed: `positions` and `ledMap` are `null` there, LED 30 is unused. `holdChanges` there stays 4. Used only by `derived/route-warnings/`. |
+| `layout.holdEmpty.json` | like `layout.holdChanges.json` plus the field `holdPresent` (§5.1): 1 everywhere, 0 at c6 r2 (index 30). The position and LED 30 **stay**, only the hold is gone. `holdChanges` there stays 4. Used only by `derived/route-warnings/`. The other three layouts have no `holdPresent`, which means "every position holds a hold". |
 | `photoPreview.png` | 32 × 39 px |
 | `photo.png` | 160 × 196 px |
 
@@ -159,16 +160,24 @@ board (3.1).
 | File | Note |
 |---|---|
 | `0x03-getSettings.response.json` | `layout` = size and sha256 of `resources/layout.holdChanges.json`; `photo` = real values of the two PNGs (`image/png`, 32 × 39 and 160 × 196) |
+| `0x02-describe.response.json` | capabilities include `configure` (§7.2) |
 | `0x04-getStatus.response.json` | routesRevision 363, routeCount 275; the wall shows route 42 |
+| `0x04-getStatus.unconfigured.response.json` | unconfigured board (§9.4): `settingsRevision`, `routeCount`, `storageFree` 0, wall off |
+| `0x06-disconnecting.setupMode.event.json` | the controller menu was opened, BLE goes off (§9.6) |
+| `0x07-setSettings.*` | request changes `name`, one role colour and both timeouts (the role colour switches the wall off, §5.3); response `settingsRevision` 13. `.invalidValue` (`201`): `idleTimeoutS` above 86400. `.locked` (`303`): writing not released |
+| `0x08-setHolds.*` | request: settingsRevision 12, c8 r3 changed (index 44), c6 r2 empty (index 30); response `settingsRevision` 13, `holdsRevision` 6. `.staleSettings` (`203`), `.invalidIndex` (`201`, index outside the layout) |
+| `0x10-setLeds.noPayload.error.json` | `201`: `setLeds` without payload |
 | `0x05-statusChanged.event.json` | after the `saveRoute` at rev 364 |
 | `0x10-setLeds.request.bin` | route 42 on the current layout: settingsRevision 12, routeId 42. Identical to `derived/route-to-frame/holdWithoutLed.bin` |
 | `0x20-syncIndex.request.json`, `.response.json` | since 363: tombstone for route 17 (rev 365) and route 58 (rev 366), `routesRevision` 368, `more: true`. Route 301 (rev 367) and route 300 (rev 368) would follow on the next page |
 | `0x20-syncIndex.reset.response.json` | `reset: true`: the first page of the complete index, without tombstones. It holds the routes with the lowest revisions (3, 12, 21, 31), `more: true` |
+| `0x20-syncIndex.resetContinue.*` | the continuation of the reset: `since` 60 is the `rev` of the last entry of the reset page, answer `reset: false`, route 58 (rev 366), `more: false` (§9.10) |
 | `0x21-getRoutes.response.json` | route 42 as in §10.1 without `angle`; 17 and 103 are deleted, hence missing |
-| `0x22-saveRoute.*` | route 300 "Sunset", saved at rev 364 |
+| `0x22-saveRoute.*` | route 300 "Sunset", saved at rev 364. `.noToken` (`104`): the field `token` is missing |
 | `0x23-updateRoute.request.json` | the complete route as it should be stored. `createdAt` is sent with its stored value; the board keeps its own anyway (§9.13). The description contains a line feed (§10.1), written as `\n` |
 | `0x24-deleteRoute.*` | route 300, deleted at rev 369 |
 | `0x30-xferBegin.*.json` | resource `photo`, `chunkSize` 234 (= MTU 247 − 13, §6.2), `transferId` 3, real size and sha256 of `resources/photo.png` |
+| `0x30-xferBegin.atEnd.request.json` | `offset` = size of `photo.png`: valid, the board answers as for `xferBegin.response.json` and sends `xferEnd` without a chunk (§6.4) |
 | `0x31-xferChunk.event.bin` | the first chunk of that transfer: transferId 3, offset 0, the first 234 bytes of `photo.png` |
 
 No route in any fixture has `angle`, because the reference wall has
@@ -225,7 +234,9 @@ same situation. They fit the same board but are not steps of the story:
 * the error files (top level and `errors/`);
 * `0x03-getSettings.unconfigured.response.json`;
 * `0x20-syncIndex.reset.response.json`;
-* `0x33-xferAbort.event.json`, instead of `xferEnd`.
+* `0x33-xferAbort.event.json` and `0x33-xferAbort.readError.event.json`, instead of `xferEnd`;
+* `0x06-disconnecting.setupMode.event.json`;
+* the new files of 1.2 (`setSettings`, `setHolds`, the new error files, `noPayload`, `noToken`, `atEnd`): each shows one request with its answer, not a step of the story. Revisions 12 → 13 and 5 → 6 follow the board as it is before the story.
 
 `layout.holdRemoved.json` shows the wall as it would be if the hold at c6 r2
 were removed. It is not the board's layout and is used only by
@@ -270,13 +281,14 @@ part of the contract.
 | `0x10-setLeds.302-notConfigured.error.json` | unconfigured board |
 | `0x22-saveRoute.401-storageFull.error.json` | no space left for the route |
 
-The other codes are in the §12 tree:
+`errors/` holds one file per code. The §12 tree may repeat a code when the case is new (for example `104` for a `saveRoute` without token). The other codes are in the §12 tree:
 
 * `102`: `0x01-hello.unsupportedVersion.error.json`, with the field
   `protocolVersion`
-* `201`: `0x22-saveRoute.invalidPosition.error.json`
-* `203`: `0x10-setLeds.staleSettings.error.json`
+* `201`: `0x22-saveRoute.invalidPosition.error.json`, also `0x07-setSettings.invalidValue`, `0x08-setHolds.invalidIndex` and `0x10-setLeds.noPayload`
+* `203`: `0x10-setLeds.staleSettings.error.json`, also `0x08-setHolds.staleSettings`
 * `205`: `0x23-updateRoute.conflict.error.json`
+* `303`: `0x07-setSettings.locked.error.json`
 
 `206` is reserved and not used in V1.
 
@@ -363,7 +375,8 @@ Route + layout → the holds the app flags as possibly outdated or missing (§5.
 **Rule.** For every hold of the route, at `i = r·cols + c`:
 
 1. **missing** if `c` is outside `0 … cols − 1`, `r` is outside
-   `0 … rows − 1`, or `positions[i]` is `null`;
+   `0 … rows − 1`, or `positions[i]` is `null`, or `holdPresent[i]` is `0` (only when the layout has
+   `holdPresent`);
 2. otherwise **outdated** if `holdChanges[i] > route.holdsRevision`.
 
 * A missing hold appears **only** in `missing`, even if its `holdChanges`
@@ -379,6 +392,9 @@ Route + layout → the holds the app flags as possibly outdated or missing (§5.
 | `notOutdatedEqualRevision` | holdChanges | holdsRevision 3, hold on c2 r10 with holdChanges 3 (3 > 3 is false) | – | – |
 | `missingHoldRemoved` | holdRemoved | hold on c6 r2, whose hold was removed | – | c6 r2 |
 | `missingOutsideGrid` | holdChanges | hold on c12 r4 (the grid has columns 0–11) | – | c12 r4 |
+| `missingHoldEmpty` | holdEmpty | hold on c6 r2: the position exists, `holdPresent` is 0 | – | c6 r2 |
+| `missingWinsOverOutdated` | holdEmpty | holdsRevision 3, hold on c6 r2 (holdChanges 4 > 3) | – | c6 r2 |
+| `emptyAndOutdated` | holdEmpty | like `outdatedAndMissing`, but the hold at c6 r2 is only empty | c8 r3, c5 r6 | c6 r2, c12 r5 |
 | `outdatedAndMissing` | holdRemoved | holdsRevision 3, holds deliberately not in reading order | c8 r3, c5 r6 | c6 r2, c12 r5 |
 
 In `outdatedAndMissing`, c6 r2 has holdChanges 4 > 3 and still appears only in
@@ -461,7 +477,7 @@ The script checks, among other things:
 * **Reference wall:**
   * layout geometry against the §5.1 example;
   * the snake chain;
-  * the relation between the three layouts.
+  * the relation between the four layouts (`holdEmpty` is `holdChanges` plus `holdPresent`).
 * **Resources:**
   * the PNGs are valid;
   * sizes and hashes in `getSettings` and `xferBegin` are the real ones.
@@ -474,7 +490,8 @@ The script checks, among other things:
   * every route keeps the limits of §10.1, including no control characters in
     text fields.
 * **Messages:**
-  * `syncIndex` ordering and flags;
+  * `syncIndex` ordering and flags, and that the continuation of a reset starts at the `rev` of the last reset entry;
+  * `setSettings` and `setHolds`: fields and limits, revisions one above the board's, indices inside the layout;
   * `getRoutes` against `maxBatch`;
   * `wallSeq` and the linked wall state;
   * error file names and code coverage.

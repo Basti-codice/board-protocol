@@ -1,0 +1,38 @@
+{
+  "layout": "resources/layout.holdEmpty.json",
+  "route": {
+    "routeId": 66,
+    "rev": 82,
+    "name": "Gone Pinch",
+    "grade": "6C",
+    "createdAt": 1779544000,
+    "updatedAt": 1779652000,
+    "holdsRevision": 5,
+    "holds": [
+      {
+        "c": 5,
+        "r": 8,
+        "role": "start"
+      },
+      {
+        "c": 6,
+        "r": 2,
+        "role": "hand"
+      },
+      {
+        "c": 7,
+        "r": 0,
+        "role": "finish"
+      }
+    ]
+  },
+  "expected": {
+    "outdated": [],
+    "missing": [
+      {
+        "c": 6,
+        "r": 2
+      }
+    ]
+  }
+}

@@ -103,13 +103,15 @@ ERROR_NAMES = {
     101: "framingError", 102: "unsupportedVersion", 103: "unknownType",
     104: "malformedPayload", 105: "messageTooLarge", 201: "invalidArgument",
     202: "notFound", 203: "staleSettings", 204: "notSupported", 205: "conflict",
-    206: "unauthorized", 301: "busy", 302: "notConfigured", 401: "storageFull",
+    206: "unauthorized", 301: "busy", 302: "notConfigured", 303: "locked",
+    401: "storageFull",
 }
 
 KINDS = {"request": 0, "response": 1, "event": 2, "error": 3}
 TYPE_NAMES = {
     0x01: "hello", 0x02: "describe", 0x03: "getSettings", 0x04: "getStatus",
-    0x05: "statusChanged", 0x06: "disconnecting", 0x10: "setLeds",
+    0x05: "statusChanged", 0x06: "disconnecting", 0x07: "setSettings",
+    0x08: "setHolds", 0x10: "setLeds",
     0x11: "setBrightness", 0x12: "wallChanged", 0x20: "syncIndex",
     0x21: "getRoutes", 0x22: "saveRoute", 0x23: "updateRoute",
     0x24: "deleteRoute", 0x30: "xferBegin", 0x31: "xferChunk", 0x32: "xferEnd",
@@ -173,7 +175,9 @@ def chain_index(c, r):
     return r * COLS + (c if r % 2 == 0 else COLS - 1 - c)
 
 
-def make_layout(hold_changes=None, removed=()):
+def make_layout(hold_changes=None, removed=(), empty=None):
+    """`empty`: None = no holdPresent field (1.1 layouts); else a set of (c, r) whose
+    position exists but holds no hold (§5.1), written as holdPresent = 0."""
     hold_changes = hold_changes or {}
     positions, led_map, changes = [], [], []
     for r in range(ROWS):
@@ -183,7 +187,7 @@ def make_layout(hold_changes=None, removed=()):
                                                 normalise(row_mm(r), FACE_H)])
             led_map.append(None if gone else chain_index(c, r))
             changes.append(hold_changes.get((c, r), 0))
-    return {
+    layout = {
         "cols": COLS,
         "rows": ROWS,
         "face": {"w": FACE_W, "h": FACE_H},
@@ -191,6 +195,11 @@ def make_layout(hold_changes=None, removed=()):
         "ledMap": led_map,
         "holdChanges": changes,
     }
+    if empty is not None:
+        layout["holdPresent"] = [
+            0 if (positions[r * COLS + c] is None or (c, r) in empty) else 1
+            for r in range(ROWS) for c in range(COLS)]
+    return layout
 
 
 def layout_file(layout):
@@ -205,7 +214,7 @@ def layout_file(layout):
         f'    "h": {layout["face"]["h"]}',
         "  },",
     ]
-    grids = ["positions", "ledMap", "holdChanges"]
+    grids = [g for g in ("positions", "ledMap", "holdChanges", "holdPresent") if g in layout]
     for n, name in enumerate(grids):
         values = layout[name]
         lines.append(f'  "{name}": [')
@@ -418,6 +427,17 @@ ROUTE_WARNINGS = {
         5, grade="7A"), [], [(12, 4)]),
     "outdatedAndMissing": ("layout.holdRemoved.json", ROUTE_31,
                            [(8, 3), (5, 6)], [(6, 2), (12, 5)]),
+    # 1.2: the position exists but holdPresent = 0 (§5.1, §5.4)
+    "missingHoldEmpty": ("layout.holdEmpty.json", board_route(
+        66, 82, "Gone Pinch",
+        [(5, 8, "start"), (6, 2, "hand"), (7, 0, "finish")],
+        5, grade="6C"), [], [(6, 2)]),
+    "missingWinsOverOutdated": ("layout.holdEmpty.json", board_route(
+        68, 84, "Old Crimp",
+        [(5, 8, "start"), (6, 2, "hand"), (7, 0, "finish")],
+        3, grade="6A"), [], [(6, 2)]),
+    "emptyAndOutdated": ("layout.holdEmpty.json", ROUTE_31,
+                         [(8, 3), (5, 6)], [(6, 2), (12, 5)]),
 }
 
 # ---------------------------------------------------------------------------
@@ -445,7 +465,8 @@ def route_warnings(r, layout):
     for h in r["holds"]:
         pos = {"c": h["c"], "r": h["r"]}
         i = grid_index(layout, h["c"], h["r"])
-        if i is None or layout["positions"][i] is None:
+        if i is None or layout["positions"][i] is None \
+                or layout.get("holdPresent", layout["positions"])[i] == 0:
             missing.append(pos)
         elif layout["holdChanges"][i] > r["holdsRevision"]:
             outdated.append(pos)
@@ -565,10 +586,12 @@ def generate():
     layout = make_layout()
     layout_changed = make_layout(HOLD_CHANGES)
     layout_removed = make_layout(HOLD_CHANGES, removed={REMOVED_HOLD})
+    layout_empty = make_layout(HOLD_CHANGES, empty={REMOVED_HOLD})
     layouts = {
         "layout.json": layout,
         "layout.holdChanges.json": layout_changed,
         "layout.holdRemoved.json": layout_removed,
+        "layout.holdEmpty.json": layout_empty,
     }
     for name, value in layouts.items():
         write(files, f"resources/{name}", layout_file(value))
@@ -594,7 +617,7 @@ def generate():
         "boardId": BOARD_ID,
         "firmware": "1.0.0",
         "hardware": "esp32-wroom-32",
-        "capabilities": ["leds", "routes", "photo"],
+        "capabilities": ["leds", "routes", "photo", "configure"],
         "maxMessage": MAX_MESSAGE,
         "maxChunk": MAX_CHUNK,
         "maxRouteHolds": MAX_ROUTE_HOLDS,
@@ -643,10 +666,38 @@ def generate():
             "wall": {"source": "app", "routeId": 42, "wallSeq": WALL_SEQ},
             "uptime": 90210,
         },
+        "0x04-getStatus.unconfigured.response.json": {
+            "settingsRevision": 0,
+            "routesRevision": 0,
+            "storageId": STORAGE_ID,
+            "routeCount": 0,
+            "storageFree": 0,
+            "brightness": BRIGHTNESS,
+            "wall": {"source": "none", "routeId": 0, "wallSeq": 4021},
+            "uptime": 42,
+        },
         "0x05-statusChanged.event.json": {"settingsRevision": SETTINGS_REVISION,
                                           "routesRevision": REV_SAVE, "storageId": STORAGE_ID},
         "0x06-disconnecting.event.json": {"reason": "idle"},
+        "0x06-disconnecting.setupMode.event.json": {"reason": "setupMode"},
+        "0x07-setSettings.request.json": {
+            "name": "Garage", "roles": {"hand": "#1e88e5"},
+            "idleTimeoutS": 900, "ledsOffAfterS": 1800},
+        "0x07-setSettings.response.json": {"settingsRevision": SETTINGS_REVISION + 1},
+        "0x07-setSettings.invalidValue.error.json": {
+            "code": 201, "message": "idleTimeoutS: 86401 is above 86400"},
+        "0x07-setSettings.locked.error.json": {
+            "code": 303, "message": "writing is not released at the controller"},
+        "0x08-setHolds.request.json": {
+            "settingsRevision": SETTINGS_REVISION, "changed": [44], "empty": [30]},
+        "0x08-setHolds.response.json": {
+            "settingsRevision": SETTINGS_REVISION + 1, "holdsRevision": HOLDS_REVISION + 1},
+        "0x08-setHolds.staleSettings.error.json": {
+            "code": 203, "message": "settingsRevision 11, expected 12"},
+        "0x08-setHolds.invalidIndex.error.json": {
+            "code": 201, "message": "changed[0]: index 144 is outside the layout"},
         "0x10-setLeds.response.json": {"limited": False, "wallSeq": WALL_SEQ},
+        "0x10-setLeds.noPayload.error.json": {"code": 201, "message": "setLeds needs a payload"},
         "0x10-setLeds.staleSettings.error.json": {"code": 203,
                                                   "message": "settingsRevision 11, expected 12"},
         "0x11-setBrightness.request.json": {"value": 120},
@@ -667,10 +718,19 @@ def generate():
             "entries": [index_entry(r) for r in (ROUTE_3, ROUTE_12, ROUTE_21, ROUTE_31)],
             "more": True,
         },
+        "0x20-syncIndex.resetContinue.request.json": {"since": 60},
+        "0x20-syncIndex.resetContinue.response.json": {
+            "routesRevision": SYNC_REVISION,
+            "reset": False,
+            "entries": [index_entry(ROUTE_58)],
+            "more": False,
+        },
         "0x21-getRoutes.request.json": {"routeIds": [42, 17, 103]},
         "0x21-getRoutes.response.json": {"routes": [ROUTE_42], "missing": [17, 103]},
         "0x22-saveRoute.request.json": {"token": 2718281828, "ownerId": "9c41e07ad2b35f18",
                                         "route": SAVE_ROUTE},
+        "0x22-saveRoute.noToken.error.json": {
+            "code": 104, "message": "required field token missing"},
         "0x22-saveRoute.response.json": {"routeId": NEW_ROUTE_ID, "rev": REV_SAVE},
         "0x22-saveRoute.invalidPosition.error.json": {
             "code": 201, "message": "holds[1]: c=12 r=3 is outside the grid"},
@@ -683,11 +743,14 @@ def generate():
         "0x24-deleteRoute.response.json": {"rev": REV_DELETE},
         "0x30-xferBegin.request.json": {"resource": "photo", "offset": 0,
                                         "chunkSize": CHUNK_SIZE},
+        "0x30-xferBegin.atEnd.request.json": {"resource": "photo", "offset": len(photo),
+                                              "chunkSize": CHUNK_SIZE},
         "0x30-xferBegin.response.json": {"transferId": TRANSFER_ID, "size": len(photo),
                                          "sha256": sha256(photo), "mime": MIME_PNG,
                                          "chunkSize": CHUNK_SIZE},
         "0x32-xferEnd.event.json": {"transferId": TRANSFER_ID},
         "0x33-xferAbort.event.json": {"transferId": TRANSFER_ID, "reason": "resourceChanged"},
+        "0x33-xferAbort.readError.event.json": {"transferId": TRANSFER_ID, "reason": "readError"},
     }
     for name, payload in messages.items():
         write(files, name, json_file(payload))
@@ -815,8 +878,9 @@ scan/scanResponse.bin scan/scanResponse.hexdump.txt
 0x23-updateRoute.conflict.error.json 0x24-deleteRoute.request.json
 0x24-deleteRoute.response.json 0x30-xferBegin.request.json 0x30-xferBegin.response.json
 0x31-xferChunk.event.bin 0x31-xferChunk.event.hexdump.txt 0x32-xferEnd.event.json
-0x33-xferAbort.event.json resources/layout.json resources/layout.holdChanges.json
+0x33-xferAbort.event.json resources/layout.json resources/layout.holdChanges.json resources/layout.holdEmpty.json
 grades.json
+0x04-getStatus.unconfigured.response.json 0x06-disconnecting.setupMode.event.json 0x07-setSettings.request.json 0x07-setSettings.response.json 0x07-setSettings.invalidValue.error.json 0x07-setSettings.locked.error.json 0x08-setHolds.request.json 0x08-setHolds.response.json 0x08-setHolds.staleSettings.error.json 0x08-setHolds.invalidIndex.error.json 0x10-setLeds.noPayload.error.json 0x20-syncIndex.resetContinue.request.json 0x20-syncIndex.resetContinue.response.json 0x22-saveRoute.noToken.error.json 0x30-xferBegin.atEnd.request.json 0x33-xferAbort.readError.event.json
 """.split()
 
 ROUTE_KEYS = ["routeId", "rev", "name", "grade", "setter", "description", "createdAt",
@@ -1259,9 +1323,82 @@ def run_checks(files):
     ck.check("errors/: exactly 101 103 104 105 202 204 301 302 401, file name matches type and code",
              not bad and codes == {101, 103, 104, 105, 202, 204, 301, 302, 401},
              ", ".join(bad) + f" codes {sorted(codes)}")
-    ck.check("errors/ + §12 tree cover every V1 code except 206, without duplicates",
-             codes | tree_codes == set(ERROR_NAMES) - {206} and not codes & tree_codes,
+    # 1.2: the tree may show a code that errors/ already has, when the case is new
+    # (for example 104 for a saveRoute without token); errors/ itself has one file per code.
+    n_errors = len([r for r in disk if r.startswith("errors/")])
+    ck.check("errors/ + §12 tree cover every V1 code except 206, errors/ one file per code",
+             codes | tree_codes == set(ERROR_NAMES) - {206} and n_errors == len(codes),
              f"tree {sorted(tree_codes)}")
+    # -- 1.2: configure messages and the other new cases (PROTOCOL.md 1.2-01 to 1.2-12) --
+    ss = load("0x07-setSettings.request.json")
+    ck.check("setSettings request: known fields only, name 1-32 bytes without control characters, "
+             "roles #rrggbb, timeouts 0-86400",
+             set(ss) <= {"name", "roles", "idleTimeoutS", "ledsOffAfterS"} and ss
+             and 1 <= utf8_bytes(ss["name"]) <= 32 and not control_chars(ss["name"])
+             and all(re.fullmatch(r"#[0-9a-f]{6}", v) for v in ss["roles"].values())
+             and 0 <= ss["idleTimeoutS"] <= 86400 and 0 <= ss["ledsOffAfterS"] <= 86400)
+    ck.check("setSettings response: settingsRevision one above the board's (a real change)",
+             load("0x07-setSettings.response.json") == {"settingsRevision": SETTINGS_REVISION + 1})
+    sh = load("0x08-setHolds.request.json")
+    lists = [sh.get(k, []) for k in ("changed", "empty", "filled")]
+    flat = [i for lst in lists for i in lst]
+    ck.check("setHolds request: settingsRevision of the board, indices are whole numbers inside "
+             "the layout, none twice, changed position keeps its hold",
+             sh["settingsRevision"] == SETTINGS_REVISION and flat
+             and all(isinstance(i, int) and 0 <= i < COLS * ROWS for i in flat)
+             and len(flat) == len(set(flat)) and not set(sh.get("changed", [])) & set(sh.get("empty", [])))
+    sh_r = load("0x08-setHolds.response.json")
+    ck.check("setHolds response: both revisions one above the board's",
+             sh_r == {"settingsRevision": SETTINGS_REVISION + 1, "holdsRevision": HOLDS_REVISION + 1})
+    ck.check("new error cases: codes 201/203/303/104 with the right names, message present",
+             all(load(f)["code"] == c and load(f)["message"] for f, c in [
+                 ("0x07-setSettings.invalidValue.error.json", 201),
+                 ("0x07-setSettings.locked.error.json", 303),
+                 ("0x08-setHolds.staleSettings.error.json", 203),
+                 ("0x08-setHolds.invalidIndex.error.json", 201),
+                 ("0x10-setLeds.noPayload.error.json", 201),
+                 ("0x22-saveRoute.noToken.error.json", 104)]))
+    reset = load("0x20-syncIndex.reset.response.json")
+    cont_req = load("0x20-syncIndex.resetContinue.request.json")
+    cont = load("0x20-syncIndex.resetContinue.response.json")
+    ck.check("syncIndex reset continuation: since = rev of the last reset entry, reset false, "
+             "entries with rev > since, ascending, no tombstone older than the reset",
+             reset["more"] and cont_req["since"] == reset["entries"][-1]["rev"]
+             and cont["reset"] is False
+             and all(e["rev"] > cont_req["since"] for e in cont["entries"])
+             and [e["rev"] for e in cont["entries"]] == sorted(e["rev"] for e in cont["entries"])
+             and not any(e.get("deleted") for e in cont["entries"]))
+    atend = load("0x30-xferBegin.atEnd.request.json")
+    xb = load("0x30-xferBegin.response.json")
+    ck.check("xferBegin at the end: offset == size of the response",
+             atend["offset"] == xb["size"] and atend["resource"] == "photo")
+    ck.check("xferAbort readError and disconnecting setupMode carry the reason",
+             load("0x33-xferAbort.readError.event.json")["reason"] == "readError"
+             and load("0x06-disconnecting.setupMode.event.json") == {"reason": "setupMode"}
+             and "configure" in load("0x02-describe.response.json")["capabilities"])
+    lay_e = load("resources/layout.holdEmpty.json")
+    lay_c2 = load("resources/layout.holdChanges.json")
+    ei = grid_index(lay_e, *REMOVED_HOLD)
+    ck.check("layout.holdEmpty.json: same wall as holdChanges plus holdPresent (all 1, 0 only at "
+             "(6,2)); position and LED stay, holdChanges unchanged, \"holdPresent\" absent elsewhere",
+             {k: v for k, v in lay_e.items() if k != "holdPresent"} == lay_c2
+             and lay_e["holdPresent"] == [0 if i == ei else 1 for i in range(COLS * ROWS)]
+             and lay_e["positions"][ei] is not None and lay_e["ledMap"][ei] is not None
+             and all("holdPresent" not in load(f"resources/{n}")
+                     for n in ("layout.json", "layout.holdChanges.json", "layout.holdRemoved.json")))
+    w = {n: load(f"derived/route-warnings/{n}.json")["expected"]
+         for n in ("missingHoldEmpty", "missingWinsOverOutdated", "emptyAndOutdated")}
+    wr = load("derived/route-warnings/missingWinsOverOutdated.json")["route"]
+    ck.check("route-warnings with holdPresent: empty position is missing; where it is also outdated "
+             "by holdChanges, it is only missing (red wins)",
+             w["missingHoldEmpty"] == {"outdated": [], "missing": [{"c": 6, "r": 2}]}
+             and w["missingWinsOverOutdated"] == {"outdated": [], "missing": [{"c": 6, "r": 2}]}
+             and lay_e["holdChanges"][ei] > wr["holdsRevision"]
+             and w["emptyAndOutdated"]["missing"] == [{"c": 6, "r": 2}, {"c": 12, "r": 5}])
+    gs = load("0x04-getStatus.unconfigured.response.json")
+    ck.check("getStatus unconfigured: settingsRevision 0, routeCount and storageFree 0, wall off",
+             gs["settingsRevision"] == 0 and gs["routeCount"] == 0 and gs["storageFree"] == 0
+             and gs["wall"] == {"source": "none", "routeId": 0, "wallSeq": gs["wall"]["wallSeq"]})
     ck.check("102 carries protocolVersion",
              load("0x01-hello.unsupportedVersion.error.json") == {"code": 102, "protocolVersion": 1})
 

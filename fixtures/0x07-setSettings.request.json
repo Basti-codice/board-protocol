@@ -1,0 +1,8 @@
+{
+  "name": "Garage",
+  "roles": {
+    "hand": "#1e88e5"
+  },
+  "idleTimeoutS": 900,
+  "ledsOffAfterS": 1800
+}

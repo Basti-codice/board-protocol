@@ -1,0 +1,23 @@
+{
+  "routesRevision": 368,
+  "reset": false,
+  "entries": [
+    {
+      "routeId": 58,
+      "rev": 366,
+      "name": "Grüne Leiste",
+      "grade": "6C+",
+      "setter": "Jörg",
+      "createdAt": 1779184000,
+      "updatedAt": 1789876000,
+      "holdsRevision": 5,
+      "feet": "any",
+      "tags": [
+        "crimpy",
+        "technical"
+      ],
+      "holdCount": 6
+    }
+  ],
+  "more": false
+}

@@ -1,0 +1,4 @@
+{
+  "code": 201,
+  "message": "idleTimeoutS: 86401 is above 86400"
+}

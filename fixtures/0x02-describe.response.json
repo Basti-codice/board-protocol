@@ -5,7 +5,8 @@
   "capabilities": [
     "leds",
     "routes",
-    "photo"
+    "photo",
+    "configure"
   ],
   "maxMessage": 4096,
   "maxChunk": 512,

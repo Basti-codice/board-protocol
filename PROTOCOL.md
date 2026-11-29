@@ -6,8 +6,8 @@ of DIY LED climbing walls.
 | | |
 |---|---|
 | **protocolVersion** | 1 |
-| **Document status** | Final for V1, nothing implemented yet |
-| **Date** | 2026-09-21 |
+| **Document status** | 1.2, not yet implemented (changes to 1.1 are listed in `CHANGELOG.md`) |
+| **Date** | 2026-11-29 |
 
 This document is the **single source of truth for the interface**. App and
 controller are both built against it and tested against the files in
@@ -47,9 +47,12 @@ addition contradicts one of them, the addition is wrong, not the rule.
    LED count, grid, mapping, hold positions, role colours and limits come from
    the board's configuration. An unconfigured board is a valid state.
 
-4. **Stored data never depends on the wiring.**
-   Everything that survives a restart is stored in grid positions. Chain indices
-   are transient and exist only on the wire.
+4. **Stored data visible at the interface never depends on the wiring.**
+   Everything the interface stores or returns is in grid positions. Chain
+   indices exist only on the wire. The controller may keep frames in chain
+   order internally (for example the last route of the button), if they are
+   bound to `settingsRevision` and discarded when it differs. They never appear
+   at the interface.
 
 5. **Unknown things are ignored, not rejected.**
    Unknown JSON fields, capability names, reason strings and set reserved bits
@@ -67,14 +70,20 @@ addition contradicts one of them, the addition is wrong, not the rule.
 
 | Data | Changed by | Over BLE |
 |---|---|---|
-| Settings, wall layout, photo, hold changes | controller menu (admin, at the controller) | read-only |
+| Wall setup: LED count and pin, colour order, current limits, wall size, layout geometry (`cols`, `rows`, `face`, `positions`, `ledMap`), photo | controller menu (admin, at the controller) | read-only |
+| Usage settings: colours, name, timeouts, hold present / hold changed (`holdPresent`, `holdChanges`) | the controller menu, or any connected app **after a button release at the controller**; the app only on boards with capability `configure` (§7.2) | read and write |
 | Routes stored on the board | any connected app | read and write |
 | LED frame, brightness | any connected app, the last input wins | write |
 
-**Why settings are read-only over BLE:** they describe how the wall is built.
-They change rarely, and only whoever built or maintains the wall should change
-them. Keeping every write path for them in the controller menu means no app can
+**Why the wall setup is read-only over BLE:** it describes how the wall is built.
+It changes rarely, and only whoever built or maintains the wall should change
+it. Keeping every write path for it in the controller menu means no app can
 break a wall's configuration.
+
+**Why usage settings can be written:** they change while the wall is in use (a
+hold is replaced, a colour is changed) and must not need the controller's Wi-Fi
+menu. A button release at the controller keeps this to someone standing at the
+wall. The messages are listed in §9 (`setSettings`, §9.16, and `setHolds`, §9.17).
 
 **The board as an exchange.** Routes stored on the board are a shared pool
 ("community routes") that every connected app can browse, display, edit and add
@@ -142,7 +151,8 @@ settings (§9.3).
   wins**; the other connections learn about it through `wallChanged` (§9.9).
 * When no slot is free, the board refuses further connections.
 * `maxConnections` always states the value actually in effect. A board may be
-  limited to one connection.
+  limited to one connection. An unconfigured board has no setting for it yet and
+  accepts one connection.
 
 **Why several connections:** at a wall with several climbers, everyone should
 see what is lit and be able to log attempts on their own phone. With a single
@@ -205,7 +215,7 @@ header costs nothing and gives both.
 * String limits are given in **UTF-8 bytes**, not characters. An umlaut takes
   2 bytes, an emoji 4.
 * Strings are sent as raw UTF-8; `\u` escapes are used only for control
-  characters.
+  characters. Control characters are U+0000–U+001F and U+007F.
 * SHA-256 hashes are 64 lowercase hex characters.
 * `boardId` and `storageId` are 4 random bytes, written as 8 lowercase hex
   characters in byte order (for example `"a4cf128e"`).
@@ -213,6 +223,8 @@ header costs nothing and gives both.
 * `routeId` is an integer in the uint32 range. `0` means "no board route".
 * An optional field that is not set is **omitted**, not sent as `null`.
 * Unknown fields are ignored (principle 5).
+* Senders send **strict JSON**. A receiver may accept more than strict JSON,
+  but anything other than whitespace after the JSON value is `104 malformedPayload`.
 
 **Binary conventions:** all multi-byte fields are **little-endian**.
 
@@ -308,8 +320,9 @@ a normal error:
 * unknown `type` → `103 unknownType` (for an event: ignore silently)
 * payload not valid JSON, wrong payload format (JSON instead of binary or the
   other way round), or a required field missing → `104 malformedPayload`
-* `length` above `maxMessage` → `105 messageTooLarge`; the bytes are counted and
-  discarded
+* `length` above `maxMessage` → `105 messageTooLarge`, sent as soon as the header
+  is read; the bytes are counted and discarded. If they stop arriving, the
+  receiver gives up after 1 s without a further answer
 
 Events are never answered, not even with an error. An event that cannot be
 processed is ignored.
@@ -362,13 +375,21 @@ downloads (§6) whenever its `sha256` in `getSettings` changes.
   "face": { "w": 1800, "h": 2200 },
   "positions":   [[417, 1364], [1250, 1364], "…", null, "…"],
   "ledMap":      [0, 1, 2, "…", 23, 22, "…", null, "…"],
-  "holdChanges": [0, 0, 5, 0, "…"]
+  "holdChanges": [0, 0, 5, 0, "…"],
+  "holdPresent": [1, 1, 1, 0, "…"]
 }
 ```
 
-`positions`, `ledMap` and `holdChanges` each have `cols × rows` entries in
-**reading order**: row 0 is the **top** row, from left to right, then row 1, and
+`positions`, `ledMap`, `holdChanges` and `holdPresent` each have `cols × rows`
+entries in **reading order**: row 0 is the **top** row, from left to right, then row 1, and
 so on.
+
+The grid is first of all an **addressing scheme**: the `{c, r}` of a route names
+a position and nothing else. Where a hold really is, is told only by
+`positions[i]`. On a regular wall the grid follows the geometry. On a wall where
+every hold was set one by one, the controller may make up a grid just large
+enough for all positions, and the geometry lives in `positions` alone. Apps
+must not draw conclusions about neighbours or order from `c` and `r`.
 
 ```
 index = row * cols + col
@@ -378,12 +399,19 @@ index = row * cols + col
 |---|---|
 | `cols`, `rows` | grid size |
 | `face` | aspect ratio of the wall face, `w : h`, any unit |
-| `positions[i]` | centre of the hold as `[x, y]`, normalised to 0–10000 across the wall face (`[0, 0]` top left, `[10000, 10000]` bottom right); `null` = no hold at this position |
+| `positions[i]` | centre of the hold as `[x, y]`, normalised to 0–10000 across the wall face (`[0, 0]` top left, `[10000, 10000]` bottom right); `null` = this position does not exist (no hold, and it takes no part in the layout) |
 | `ledMap[i]` | chain index of the LED at this position; `null` = no LED here |
 | `holdChanges[i]` | the `holdsRevision` at which the hold at this position last changed; `0` = never (§5.4) |
+| `holdPresent[i]` | `1` = a hold sits at this position now, `0` = the position exists but is empty (a hold was taken off, a new one may follow). Optional as a whole: if the field is missing, every position counts as `1`. Where `positions[i]` is `null` the entry is `0` and means nothing |
 
 Chain indices that no position refers to belong to LEDs that are in the chain
 but not used. They always stay dark.
+
+**Why `holdPresent` and not `positions[i] = null`:** `null` means the position
+does not exist; it comes from rebuilding the layout in the controller menu and
+takes the position and its LED mapping with it. `holdPresent` changes only the
+state of an existing position, so a hold can be taken off and put back without
+rebuilding the layout, and `positions`, `ledMap` and the photo stay as they are.
 
 **Why a table and not parameters:** parameters (start corner, snake direction,
 skipped LEDs) only describe perfectly regular walls. A skipped position, a row
@@ -401,9 +429,14 @@ that differs from the others, is simply part of the positions.
 
 ### 5.2 Valid route positions
 
-A route may use **every position that has a hold** (`positions[i]` not `null`),
+A route may use **every position that exists** (`positions[i]` not `null`),
 with or without an LED. Holds without an LED are shown in the app only; on the
 wall they stay dark.
+
+A position with `holdPresent[i] = 0` stays valid too: a stored route that uses it
+remains storable and readable (principle 4), and the board does not check it.
+Apps do not offer such a position when a route is created, and treat a hold of
+a stored route on it as missing (§5.4).
 
 **Why:** walls often have foothold rows without LEDs, and a route must be able
 to mark feet there. Removing an LED later must not make stored routes invalid
@@ -411,8 +444,10 @@ to mark feet there. Removing an LED later must not make stored routes invalid
 
 ### 5.3 settingsRevision
 
-`settingsRevision` counts every change made in the controller menu: settings,
-layout, photo and hold changes alike.
+`settingsRevision` counts every change to the settings, the layout, the photo
+and the state of the holds, whether it was made in the controller menu or by an
+app (`setSettings`, §9.16, `setHolds`, §9.17). A `setSettings` or `setHolds` that
+changes nothing does not count; saving in the controller menu always counts.
 
 If the app computes a frame with an outdated `ledMap`, the wrong holds light up,
 and the board cannot notice, because it only sees indices. Therefore every
@@ -424,6 +459,11 @@ what changed, recomputes and sends again.
 changes, the board switches all LEDs off (wall state `none`, §9.4) and sends
 `wallChanged` to all connections. A frame computed with the old settings could
 show wrong holds or colours, and the board cannot recompute it (principle 2).
+**One exception:** a `setSettings` that changes only `name`, `idleTimeoutS` or
+`ledsOffAfterS` leaves the wall as it is, because none of them changes what a
+frame shows. `settingsRevision` still increases, so a `setLeds` computed before
+is answered `203` and the app sends it again. The last route of the button is
+discarded too, because it is bound to `settingsRevision` (principle 4).
 
 `settingsRevision` is a uint16 that wraps around; it is only ever compared for
 equality.
@@ -433,9 +473,10 @@ equality.
 When holds are replaced, the wiring stays the same, but routes set before may no
 longer be climbable.
 
-* In the controller menu, the admin marks the positions whose holds changed, or
-  all positions. The board increases `holdsRevision` by 1 and sets
-  `holdChanges[i]` of every marked position to the new value.
+* Holds are marked as changed with `setHolds` (§9.17) or in the controller menu.
+  The board increases `holdsRevision` by 1 and sets `holdChanges[i]` of every
+  marked position to the new value. Every change of `holdPresent[i]` marks its
+  position as well.
 * Every route stores the `holdsRevision` its holds were set against: the
   board's `holdsRevision` at the moment the holds were created or last edited.
   The app sets it, also for a route that was created on the phone and published
@@ -443,12 +484,21 @@ longer be climbable.
 * `holdsRevision` starts at 0 and never decreases.
 * A route is **possibly outdated** if at least one of its holds sits on a
   position with `holdChanges[i] > route.holdsRevision`.
-* A route hold on a position that no longer has a hold (`positions[i]` is
-  `null`, or the position is outside the grid after a rebuild) is **missing**.
+* A route hold on a position that has no hold now is **missing**: `positions[i]`
+  is `null`, or the position is outside the grid after a rebuild, or
+  `holdPresent[i]` is `0`.
 
-Outdated and missing holds are warnings computed by the app. They never block
-anything: the route can still be displayed, and missing holds simply stay dark.
-A new photo alone never marks a route as outdated.
+The app judges every route and gives it one of three states:
+
+| State | Condition | App behaviour |
+|---|---|---|
+| **missing** (red) | at least one hold of the route is missing | the route cannot be used: the app does not show it on the wall. This state wins over *possibly outdated* |
+| **possibly outdated** (orange) | no hold is missing, at least one is outdated | the app warns; the route can still be shown |
+| ok | neither | – |
+
+The states are rules for apps. The board does not check them and never blocks
+anything: a `setLeds` frame works as it always does, and holds without an LED
+stay dark. A new photo alone never marks a route as outdated.
 
 **Why per position:** with a single global counter, moving one hold would flag
 every route on the board, and a warning that is always on gets ignored.
@@ -559,6 +609,9 @@ The offset lets the app detect a gap and put each chunk in the right place. The
 present (no photo stored) → `202 notFound` · `offset` beyond `size` →
 `201 invalidArgument` · unconfigured board → `302 notConfigured`.
 
+`offset` equal to `size` is valid: the board answers and sends `xferEnd` at once,
+without a chunk.
+
 **Why no acknowledgements:** uploads are not part of V1. For downloads the phone
 is the fast side, BLE delivers in order, and the offset check plus the SHA-256
 catch everything else. This removes windows, acknowledgements and their
@@ -622,6 +675,7 @@ V1 defines:
 | `leds` | `setLeds`, `setBrightness`, wall state, `wallChanged` |
 | `routes` | route storage: `syncIndex`, `getRoutes`, `saveRoute`, `updateRoute`, `deleteRoute` |
 | `photo` | the board can store a photo (`photoPreview`, `photo`) |
+| `configure` | usage settings can be written over BLE after a button release at the controller: `setSettings` (§9.16), `setHolds` (§9.17) |
 
 Reserved for later, named here so they are not assigned twice: `sensors`,
 `animations`, `stream`, `localPlayback`, `ota`, `bulkChannel`, `auth`,
@@ -694,6 +748,7 @@ The hundreds digit tells the app what to do, even for a code it does not know.
 3xx  State
  301  busy                 a transfer is already running on this connection
  302  notConfigured        the board has no configuration yet
+ 303  locked               writing usage settings is not released at the controller (§9)
 
 4xx  Storage
  401  storageFull          no space left for this route
@@ -706,7 +761,7 @@ New codes are additions within a range and do not increase `protocolVersion`.
 | What | Value | Who |
 |---|---|---|
 | Gap between packets of one message | 1 s | both (§4.6) |
-| Answer to a request | 3 s until its first packet arrives; 10 s for `saveRoute`, `updateRoute` and `deleteRoute`, because they write to storage | app: the request counts as failed and the app closes the connection |
+| Answer to a request | 3 s until its first packet arrives; 10 s for `saveRoute`, `updateRoute`, `deleteRoute`, `setSettings` and `setHolds`, because they write to storage | app: the request counts as failed and the app closes the connection |
 | Gap between transfer chunks | 5 s | app (§6.4) |
 | Idle connection | `idleTimeoutS` from the settings | board (§9.6) |
 
@@ -726,16 +781,24 @@ link is broken, and reconnecting is the simplest robust reaction.
 A request that failed (timeout, lost connection) may be repeated, but only where
 repeating cannot do harm:
 
-* **Always safe:** all reading requests, `setLeds`, `setBrightness`. `setLeds`
-  always carries a full frame, so a repeated or newer frame repairs any earlier
-  failure.
+* **Always safe:** all reading requests, `setLeds`, `setBrightness`,
+  `setSettings`. `setLeds` always carries a full frame, so a repeated or newer
+  frame repairs any earlier failure. `setSettings` sets values and counts only
+  real changes (§9.16). `setHolds` carries the `settingsRevision` it was
+  decided against: repeated after it succeeded, it is answered `203`, and the
+  app finds the change already made (§9.17).
 * **Route changes** (`saveRoute`, `updateRoute`, `deleteRoute`) carry a
   `token`: a random uint32 the app creates once per operation and reuses for
   every repetition of that operation. The board remembers the answers to the
   last 16 tokens, across all connections and across restarts. A request with a
   known token gets the remembered answer and is not carried out a second time.
   The token is stored in the same step as the change it belongs to: after a
-  power loss, either both exist or neither.
+  power loss, either both exist or neither. The `token` is required; a request
+  without it is `104`. Only a change that was carried out remembers its token:
+  a request that failed changed nothing, and may be sent again, corrected, with
+  the same token. The board checks in this order, as far as the message has the
+  check: known token (remembered answer), `302`, `104`, `202`, `205`, `201`,
+  `401`.
 * **Never repeated unchanged:** requests that failed with `1xx`, `2xx` or
   `4xx`. (`203` and `205` lead to a changed request, see below.)
 
@@ -751,6 +814,7 @@ restart between saving and answering has the same effect.
   asking the user.
 * `205 conflict`: the user decides (§9.13).
 * `301 busy`: wait for the running transfer to finish, then try again.
+* `303 locked`: nothing was changed. The app tells the user to release writing at the controller and, once the user confirms, sends the same request again.
 
 ---
 
@@ -760,7 +824,7 @@ restart between saving and answering has the same effect.
 
 ```
 0x00        reserved
-0x01-0x0F   session, description, status
+0x01-0x0F   session, description, status, usage settings
 0x10-0x1F   LEDs and wall state
 0x20-0x2F   routes
 0x30-0x3F   transfers
@@ -776,6 +840,8 @@ restart between saving and answering has the same effect.
 | `0x04` | `getStatus` | request / response | app → board | – |
 | `0x05` | `statusChanged` | event | board → app | – |
 | `0x06` | `disconnecting` | event | board → app | – |
+| `0x07` | `setSettings` | request / response | app → board | `configure` |
+| `0x08` | `setHolds` | request / response | app → board | `configure` |
 | `0x10` | `setLeds` | request / response | app → board | `leds` |
 | `0x11` | `setBrightness` | request / response | app → board | `leds` |
 | `0x12` | `wallChanged` | event | board → app | `leds` |
@@ -794,6 +860,13 @@ restart between saving and answering has the same effect.
 * The app sends `hello` first and nothing else until it has the answer.
 * On an unconfigured board, every request except `hello`, `describe`,
   `getSettings` and `getStatus` is answered with `302 notConfigured`.
+* **Write protection.** A request of capability `configure` is only carried out
+  while writing is released at the controller (a button action there). The
+  release applies to the whole board, not to one connection, and ends after a
+  time the board decides or when the admin ends it at the controller; the app
+  must not assume a duration. Without a release the board answers
+  `303 locked` and changes nothing. On an unconfigured board `302` comes first.
+  Routes, LED frames and brightness never need a release.
 
 ---
 
@@ -817,7 +890,7 @@ that is clear after a few dozen bytes, and the app never has to parse a
 | Field | Meaning |
 |---|---|
 | `boardId` | 4 random bytes the board creates once, on its first start, and replaces only with a factory reset. Identifies the board permanently; the name may change. |
-| `name` | board name, set in the controller menu, ≤ 32 bytes; an unconfigured board reports a default name |
+| `name` | board name, set in the controller menu or with `setSettings` (§9.16), ≤ 32 bytes; an unconfigured board reports a default name |
 
 **Error:** if `protocolVersion` differs → `102 unsupportedVersion`:
 ```json
@@ -866,8 +939,12 @@ update. Once per session.
 
 ### 9.3 `0x03` getSettings
 
-How the wall is built. Changes rarely and only in the controller menu:
-**read-only over BLE.** There is deliberately no `setSettings`.
+How the wall is built and used. The wall setup (LED count and pin, colour order,
+current limits, layout geometry, photo) changes only in the controller menu and is
+**read-only over BLE**. On boards with capability `configure` (§7.2) a subset of
+usage settings can be written with `setSettings` (§9.16): `name`, `roles`,
+`idleTimeoutS` and `ledsOffAfterS`, and the state of the holds with `setHolds`
+(§9.17).
 
 **Request:** empty
 
@@ -921,8 +998,8 @@ Unconfigured board:
 ```
 
 **Roles, not colours:** routes store the role of each hold, never its colour. A
-colour changed in the controller menu applies to every route at once, and no
-route becomes wrong.
+colour changed in the controller menu or by an app applies to every route at
+once, and no route becomes wrong.
 
 **Caching:** the app keeps the layout and the photos and loads a resource again
 only when its `sha256` changes.
@@ -976,6 +1053,9 @@ settings, resources or the route index only if the matching revision,
 
 After every start of the board, the wall is off: `source` is `"none"`.
 
+On an unconfigured board (§9.3), `routeCount` and `storageFree` are `0` and
+`brightness` has the board's default value; the other fields are real.
+
 **Why three description messages:** the split follows the rate of change, not
 the topic. The most frequent case, reconnecting and checking whether anything
 happened, costs one small message instead of the full settings.
@@ -986,7 +1066,7 @@ happened, costs one small message instead of the full settings.
 
 Sent by the board to **all** connections whenever `settingsRevision`,
 `routesRevision` or `storageId` changes, for example after another phone saved a
-route or after a change in the controller menu.
+route or after a change of the settings, in the controller menu or by an app.
 
 ```json
 { "settingsRevision": 13, "routesRevision": 88, "storageId": "5be0a913" }
@@ -1005,8 +1085,10 @@ Sent by the board right before it closes a connection on its own.
 { "reason": "idle" }
 ```
 
-V1 reason: `idle`, meaning no message from this connection for `idleTimeoutS`
-seconds. Unknown reasons are shown generically.
+V1 reasons: `idle`, meaning no message from this connection for `idleTimeoutS`
+seconds; `setupMode`, meaning the board closes every connection and restarts
+into the controller menu, during which BLE is off (the app shows that setup is
+running and connects again later). Unknown reasons are shown generically.
 
 **Rules**
 
@@ -1043,8 +1125,14 @@ current budget. `wallSeq` is the wall's sequence number after this frame
 (§9.4, §9.9).
 
 **Errors:** `203 staleSettings` if the revision does not match ·
-`201 invalidArgument` if the payload is not exactly `7 + ledCount × 3` bytes ·
+`201 invalidArgument` if the payload is not exactly `7 + ledCount × 3` bytes,
+also when there is no payload at all (`length = 0`) · `104 malformedPayload` if a
+payload of one byte or more is not binary (flags bit 0 = 0) ·
 `302 notConfigured` on an unconfigured board.
+
+`203` is checked before `201` whenever the payload holds the two revision bytes:
+an app with outdated settings usually has an outdated `ledCount` too, and `203`
+makes it reload, while `201` would count as a bug (§8.2).
 
 **The board then**
 
@@ -1170,10 +1258,23 @@ the `storageId` stays the same.
   of the last entry received.
 * Changes made while the app is paging get higher revisions and arrive on later
   pages; nothing is skipped.
-* The board keeps only a limited number of tombstones. If `since` is older than
-  the oldest tombstone it still has, or larger than `routesRevision`, the board
-  answers with `reset: true` and the complete index as for `since = 0`, without
-  tombstones. The app then discards its index before applying the entries.
+* The board keeps only a limited number of tombstones. It answers with
+  `reset: true` if `since` is larger than `routesRevision`, or smaller than the
+  `rev` of the newest tombstone it has given up (a tombstone the app has not
+  seen is gone). A `reset` answer is the complete index as for `since = 0`,
+  without tombstones, as its first page. The app discards its index before
+  applying the entries.
+* **Paging a reset:** if a `reset` page has `more: true`, the board remembers,
+  per connection, two numbers: the `rev` of the last entry sent, and
+  `routesRevision` at the moment the reset began. The next `syncIndex` of that
+  connection with exactly this `since` is a continuation: `reset: false`, and
+  all routes and tombstones with `rev > since`. (A tombstone that is older than
+  the reset is harmless: the reset index does not contain its route.) A
+  continuation page with `more: true` moves the remembered `rev` on. Any other
+  `since`, a page with `more: false` and a new connection clear both numbers, so
+  an interrupted reset starts over. If a tombstone with a `rev` above the
+  remembered `routesRevision` is given up while the app pages, the paging starts
+  over with a new `reset`: that deletion could no longer reach the app.
 * If `storageId` has changed (§9.4), the app discards its index and starts at
   `since = 0`.
 
@@ -1259,12 +1360,13 @@ Stores a new route on the board.
 
 **Errors**
 
-* `201 invalidArgument`: a hold outside the grid or on a position without a hold
-  (§5.2), the same position twice, an unknown role, no hold at all, more than
+* `201 invalidArgument`: a hold outside the grid or on a position that does not exist
+  (`positions[i]` is `null`, §5.2), the same position twice, an unknown role, no hold at all, more than
   `maxRouteHolds` holds, an empty name, `holdsRevision` above the board's
   current value, or a field beyond its limit (§10.1)
 * `401 storageFull`: no space left
 * `302 notConfigured`
+* `104 malformedPayload`: `token` or another required field is missing
 
 ---
 
@@ -1301,7 +1403,7 @@ every route.
   `rev` as `baseRev` and a new `token`, because it is a new operation) or
   **discard**.
 * `202 notFound`: the route was deleted in the meantime.
-* `201`, `401`, `302` as for `saveRoute`.
+* `201`, `401`, `302`, `104` as for `saveRoute`.
 
 **Why `baseRev`:** two people editing the same route would otherwise overwrite
 each other without noticing.
@@ -1323,7 +1425,7 @@ each other without noticing.
 Leaves a tombstone with this `rev` (§9.10). In V1 every connected app may delete
 every route. Copies in users' libraries are not affected.
 
-**Error:** `202 notFound`.
+**Errors:** `202 notFound`, `302 notConfigured`, `104` (no `token`).
 
 ---
 
@@ -1352,8 +1454,113 @@ Sequence and rules: §6. The payloads:
 ```json
 { "transferId": 3, "reason": "resourceChanged" }
 ```
-Reasons in V1: `userCancelled`, `gap`, `resourceChanged`. Unknown reasons are
-treated like any other abort.
+Reasons in V1: `userCancelled`, `gap`, `resourceChanged`, `readError` (the board
+could not read the resource). Unknown reasons are treated like any other abort.
+
+---
+
+### 9.16 `0x07` setSettings
+
+Changes usage settings: values that may change while the wall is in use. The
+wall setup (LED count and pin, colour order, current limits, wall size, layout,
+photo) cannot be changed over BLE (§1). Capability `configure`; needs the
+release at the controller (§9, write protection).
+
+**Request**
+```json
+{
+  "name": "Basement",
+  "roles": { "hand": "#2962ff" },
+  "idleTimeoutS": 600,
+  "ledsOffAfterS": 1800
+}
+```
+
+Every field is optional, but at least one known field must be present. Only the
+fields present are changed.
+
+| Field | Rule |
+|---|---|
+| `name` | 1 to 32 bytes of UTF-8, no control characters (U+0000–U+001F, U+007F) |
+| `roles` | object; only the roles listed are changed; each value `"#rrggbb"` (six lowercase hex digits). A role name that is not defined is ignored (principle 5) |
+| `idleTimeoutS` | integer, 0 to 86400; `0` = never (§9.6) |
+| `ledsOffAfterS` | integer, 0 to 86400; `0` = never |
+
+**Response**
+```json
+{ "settingsRevision": 13 }
+```
+
+**Rules**
+
+* **All or nothing:** if one field is invalid, nothing is changed.
+* **Only real changes count:** if none of the values differs from the stored
+  one, nothing changes, `settingsRevision` stays, and the response carries the
+  current value. A repeated request is therefore always safe (§8.5).
+* **A real change** is stored before the answer is sent and increases
+  `settingsRevision`. If `roles` changed, the wall goes off (§5.3) and the board
+  sends `wallChanged`; a change of only `name`, `idleTimeoutS` or `ledsOffAfterS`
+  leaves the wall on. The board sends `statusChanged` to all connections, as for
+  a change in the controller menu; apps reload `getSettings`.
+* A new `name` is used in `hello` and in the scan data from then on; a new
+  `idleTimeoutS` applies from the next message of each connection.
+
+**Errors:** `302` (unconfigured board) before `303` (not released), then `104`
+(no JSON object, or no known field) and `201` (a value is invalid or has the wrong type). `203` does
+not apply, the request carries no `settingsRevision`.
+
+---
+
+### 9.17 `0x08` setHolds
+
+Sets which positions hold a hold and marks holds as changed (§5.4). Capability
+`configure`; needs the release at the controller (§9, write protection).
+
+**Request**
+```json
+{ "settingsRevision": 12, "changed": [12, 13], "empty": [5], "filled": [6] }
+```
+
+| Field | Meaning |
+|---|---|
+| `settingsRevision` | required; the revision the app decided against (as in `setLeds`, §5.3) |
+| `changed` | positions whose hold was replaced and is still there |
+| `empty` | positions to set to `holdPresent = 0` (hold taken off) |
+| `filled` | positions to set to `holdPresent = 1` (hold put on) |
+
+`changed`, `empty` and `filled` are lists of **layout indices** (`row × cols +
+col`, §5.1), all optional, at least one not empty. Each index must name an
+existing position (`positions[i]` is not `null`); no index appears twice, also
+not in two lists. A position in `changed` keeps its hold, so its `holdPresent` is 1 after the request. A
+position already in the requested state is not an error and not a change.
+
+**Response**
+```json
+{ "settingsRevision": 13, "holdsRevision": 6 }
+```
+
+**Rules**
+
+* The **marked positions** are those in `changed` and every position whose
+  `holdPresent` really changes. If there are none, nothing changes and the
+  response carries the current revisions.
+* Otherwise, in one step before the answer: `holdPresent` is updated,
+  `holdsRevision` increases by 1, `holdChanges[i]` of every marked position is
+  set to it, the layout resource gets a new `sha256`, `settingsRevision`
+  increases and the wall goes off (§5.3). The events are sent as for any change
+  of `settingsRevision` (§9.5, §9.9).
+* **Repeating is safe:** after a success the `settingsRevision` of the request
+  is outdated, so a repeated request is answered `203`. The app reloads, finds
+  the change made, and sends nothing more.
+* The size of a request is limited by `maxMessage`. An index takes up to 5
+  bytes, so about 800 indices fit into 4096 bytes. An app that has to mark more
+  splits the request and uses the `settingsRevision` of each response for the
+  next one.
+
+**Errors:** `302` (unconfigured), `303` (not released), `104` (no JSON object,
+`settingsRevision` missing, no list, all lists empty, or a list that is not made of whole
+numbers), `203` (outdated revision), `201` (an index outside the layout, on a
+position that does not exist, or twice). `203` is checked before `201`: a stale layout is the likelier cause.
 
 ---
 
@@ -1389,14 +1596,14 @@ treated like any other abort.
 | `routeId` | int | yes | board | §9.12; never reused |
 | `rev` | int | yes | board | §9.10 |
 | `name` | string | yes | app | 1–48 bytes |
-| `grade` | string | no | app | Font grade from Appendix A; omitted = no grade |
+| `grade` | string | no | app | Font grade from Appendix A; omitted = no grade. The board stores the string as sent and checks neither its length nor its value |
 | `setter` | string | no | app | ≤ 32 bytes |
 | `description` | string | no | app | ≤ 280 bytes; the setter's note, visible to everyone |
 | `createdAt` | int | yes | app | Unix seconds; set once by `saveRoute` |
 | `updatedAt` | int | yes | app | Unix seconds |
 | `holdsRevision` | int | yes | app | §5.4; not above the board's current value |
-| `angle` | int | no | app | 0–90; wall angle in degrees the route was set for; apps set it only on walls with `angleAdjustable` |
-| `feet` | string | no | app | foot rule, see below; omitted = `marked` |
+| `angle` | int | no | app | 0–90; wall angle in degrees the route was set for; apps set it only on walls with `angleAdjustable`; the board stores it on any wall |
+| `feet` | string | no | app | foot rule, see below; omitted = `marked`. The board stores the string as sent |
 | `tags` | string[] | no | app | ≤ 8 tags, each ≤ 24 bytes |
 | `holds` | object[] | yes | app | 1 … `maxRouteHolds`; `c` column, `r` row, `role` from `roles`; each position at most once; positions per §5.2 |
 
@@ -1460,9 +1667,9 @@ none requires a new `protocolVersion`.
 | PIN / authentication | capability `auth`, error `206 unauthorized` |
 | Ascent counters per route | capability `ascents` |
 | Second channel pair for bulk data | capability `bulkChannel` |
-| Firmware update over BLE | not planned: firmware is updated in the controller menu over Wi-Fi; the name `ota` stays reserved |
+| Firmware update over BLE | not planned: the controller has no over-the-air update and is updated over USB (a browser page using WebSerial is planned); the name `ota` stays reserved |
 | Uploading the photo over BLE | not planned: the photo is set in the controller menu |
-| Changing settings over BLE | deliberately never: settings belong to the controller menu |
+| Changing the wall setup over BLE | deliberately never: LED count and pin, colour order, current limits, layout and photo belong to the controller menu. Usage settings: see capability `configure` (§7.2) |
 | Searching on the board | deliberately never: the app filters its index (§9.10) |
 
 ---
@@ -1515,11 +1722,22 @@ fixtures/
   0x03-getSettings.response.json
   0x03-getSettings.unconfigured.response.json
   0x04-getStatus.response.json
+  0x04-getStatus.unconfigured.response.json
   0x05-statusChanged.event.json
   0x06-disconnecting.event.json
+  0x06-disconnecting.setupMode.event.json
+  0x07-setSettings.request.json
+  0x07-setSettings.response.json
+  0x07-setSettings.invalidValue.error.json
+  0x07-setSettings.locked.error.json
+  0x08-setHolds.request.json
+  0x08-setHolds.response.json
+  0x08-setHolds.staleSettings.error.json
+  0x08-setHolds.invalidIndex.error.json
   0x10-setLeds.request.bin
   0x10-setLeds.request.hexdump.txt
   0x10-setLeds.response.json
+  0x10-setLeds.noPayload.error.json
   0x10-setLeds.staleSettings.error.json
   0x11-setBrightness.request.json
   0x11-setBrightness.response.json
@@ -1527,10 +1745,13 @@ fixtures/
   0x20-syncIndex.request.json
   0x20-syncIndex.response.json          with a tombstone and more = true
   0x20-syncIndex.reset.response.json
+  0x20-syncIndex.resetContinue.request.json
+  0x20-syncIndex.resetContinue.response.json
   0x21-getRoutes.request.json
   0x21-getRoutes.response.json          with missing IDs
   0x22-saveRoute.request.json
   0x22-saveRoute.response.json
+  0x22-saveRoute.noToken.error.json
   0x22-saveRoute.invalidPosition.error.json
   0x23-updateRoute.request.json
   0x23-updateRoute.response.json
@@ -1538,18 +1759,23 @@ fixtures/
   0x24-deleteRoute.request.json
   0x24-deleteRoute.response.json
   0x30-xferBegin.request.json
+  0x30-xferBegin.atEnd.request.json
   0x30-xferBegin.response.json
   0x31-xferChunk.event.bin
   0x31-xferChunk.event.hexdump.txt
   0x32-xferEnd.event.json
   0x33-xferAbort.event.json
-  errors/                               one error per V1 code not covered above,
+  0x33-xferAbort.readError.event.json
+  errors/                               one error per V1 code not covered above
+                                        (a case in the list above may repeat a code),
                                         0xTT-<message>.<code>-<name>.error.json
   resources/
     layout.json                         reference wall before any hold change
     layout.holdChanges.json             same wall after hold changes (holdsRevision 5);
                                         the layout resource of getSettings
     layout.holdRemoved.json             same wall with one hold removed
+    layout.holdEmpty.json               same wall, the position of that hold still exists
+                                        but holdPresent = 0 (§5.1)
     photoPreview.png                    32 × 39 px
     photo.png                           160 × 196 px
   derived/
