@@ -761,6 +761,7 @@ The hundreds digit tells the app what to do, even for a code it does not know.
 
 4xx  Storage
  401  storageFull          no space left for this route or photo
+ 402  storageError         storing a change failed (a write or a rename did not work); nothing was changed
 ```
 
 New codes are additions within a range and do not increase `protocolVersion`.
@@ -1531,7 +1532,7 @@ fields present are changed.
   `idleTimeoutS` applies from the next message of each connection.
 
 **Errors:** `302` (unconfigured board) before `303` (not released), then `104`
-(no JSON object, or no known field) and `201` (a value is invalid or has the wrong type). `203` does
+(no JSON object, or no known field) and `201` (a value is invalid or has the wrong type) and `402` (storing the change failed; nothing changed). `203` does
 not apply, the request carries no `settingsRevision`.
 
 ---
@@ -1585,7 +1586,7 @@ position already in the requested state is not an error and not a change.
 **Errors:** `302` (unconfigured), `303` (not released), `104` (no JSON object,
 `settingsRevision` missing, no list, all lists empty, or a list that is not made of whole
 numbers), `203` (outdated revision), `201` (an index outside the layout, on a
-position that does not exist, or twice). `203` is checked before `201`: a stale layout is the likelier cause.
+position that does not exist, or twice) and `402` (storing the change failed; nothing changed). `203` is checked before `201`: a stale layout is the likelier cause.
 
 ---
 
@@ -1697,8 +1698,8 @@ picture shows.
 | Message | Codes, in the order the board checks them |
 |---|---|
 | `photoBegin` | `302`, `303`, `104` (no JSON object or a field missing), `204` (`mime`), `201` (a size or hash out of range, `chunkSize` below 1), `301`, `401` |
-| `photoChunk` | `302`, `303`, `104` (not binary or shorter than 6 bytes), `202` (no such upload), `201` (the offset does not continue, no data, more than `chunkSize`, or beyond the end of the stream; the chunk is ignored, the upload stays open) |
-| `photoEnd` | `302`, `303`, `104`, `202` (no such upload), `201` (bytes missing, SHA-256 differs, not a valid JPEG, preview width outside 160 to 480) |
+| `photoChunk` | `302`, `303`, `104` (not binary or shorter than 6 bytes), `202` (no such upload), `201` (the offset does not continue, no data, more than `chunkSize`, or beyond the end of the stream; the chunk is ignored, the upload stays open), `402` (writing the chunk failed; the upload is discarded) |
+| `photoEnd` | `302`, `303`, `104`, `202` (no such upload), `201` (bytes missing, SHA-256 differs, not a valid JPEG, preview width outside 160 to 480), `402` (storing the new photo failed; the old one stays) |
 
 **Why every chunk is a request:** the board writes to storage, which is slower and
 less predictable than the radio. With an answer per chunk and a `window`, the

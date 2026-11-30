@@ -113,7 +113,7 @@ ERROR_NAMES = {
     104: "malformedPayload", 105: "messageTooLarge", 201: "invalidArgument",
     202: "notFound", 203: "staleSettings", 204: "notSupported", 205: "conflict",
     206: "unauthorized", 301: "busy", 302: "notConfigured", 303: "locked",
-    401: "storageFull",
+    401: "storageFull", 402: "storageError",
 }
 
 KINDS = {"request": 0, "response": 1, "event": 2, "error": 3}
@@ -869,6 +869,7 @@ def generate():
         (0x30, 301, "transfer 3 is running on this connection"),
         (0x10, 302, "board not configured"),
         (0x22, 401, "no space left for this route"),
+        (0x07, 402, "storing the settings failed"),
     ]
     for type_, code, message in errors:
         name = TYPE_NAMES.get(type_, "unknown")
@@ -1414,8 +1415,8 @@ def run_checks(files):
             bad.append(rel)
         codes.add(code)
     tree_codes = {load(rel)["code"] for rel in disk if "/" not in rel and rel.endswith(".error.json")}
-    ck.check("errors/: exactly 101 103 104 105 202 204 301 302 401, file name matches type and code",
-             not bad and codes == {101, 103, 104, 105, 202, 204, 301, 302, 401},
+    ck.check("errors/: exactly 101 103 104 105 202 204 301 302 401 402, file name matches type and code",
+             not bad and codes == {101, 103, 104, 105, 202, 204, 301, 302, 401, 402},
              ", ".join(bad) + f" codes {sorted(codes)}")
     # 1.2: the tree may show a code that errors/ already has, when the case is new
     # (for example 104 for a saveRoute without token); errors/ itself has one file per code.

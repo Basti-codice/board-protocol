@@ -291,6 +291,7 @@ part of the contract.
 | `0x30-xferBegin.301-busy.error.json` | a transfer is already running on this connection |
 | `0x10-setLeds.302-notConfigured.error.json` | unconfigured board |
 | `0x22-saveRoute.401-storageFull.error.json` | no space left for the route |
+| `0x07-setSettings.402-storageError.error.json` | storing the change failed (write error); nothing changed |
 
 `errors/` holds one file per code. The §12 tree may repeat a code when the case is new (for example `104` for a `saveRoute` without token). The other codes are in the §12 tree:
 

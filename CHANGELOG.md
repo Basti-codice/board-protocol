@@ -66,6 +66,8 @@ working. Not yet implemented by firmware or app.
   `0x36 photoEnd`, with their errors and the fixtures `uploadPhoto.jpg` and
   `uploadPreview.jpg`.  Requires the `configure` capability.
 * Route states missing (red) and possibly outdated (orange) are named in §5.4.
+* New error `402 storageError` (§8.3): storing a change failed, nothing changed. Used by
+  `setSettings`, `setHolds` and the photo upload (§9.16 to §9.18), where `401` stays for "no space".
 * Further clarifications in `PROTOCOL.md`; see the diff of this commit.
 * `fixtures/`: 16 new files and `layout.holdEmpty.json`, three new
   `derived/route-warnings/` cases, `configure` in `describe`.
