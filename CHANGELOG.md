@@ -68,6 +68,7 @@ working. Not yet implemented by firmware or app.
 * Route states missing (red) and possibly outdated (orange) are named in §5.4.
 * New error `402 storageError` (§8.3): storing a change failed, nothing changed. Used by
   `setSettings`, `setHolds` and the photo upload (§9.16 to §9.18), where `401` stays for "no space".
+* `setSettings` and `setHolds` are answered `301` while a photo upload is open (§9.16, §9.17).
 * Further clarifications in `PROTOCOL.md`; see the diff of this commit.
 * `fixtures/`: 16 new files and `layout.holdEmpty.json`, three new
   `derived/route-warnings/` cases, `configure` in `describe`.

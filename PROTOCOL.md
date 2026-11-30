@@ -1531,7 +1531,7 @@ fields present are changed.
 * A new `name` is used in `hello` and in the scan data from then on; a new
   `idleTimeoutS` applies from the next message of each connection.
 
-**Errors:** `302` (unconfigured board) before `303` (not released), then `104`
+**Errors:** `301` (a photo upload is open, §9.18: it would take the upload's files with it) first, then `302` (unconfigured board) before `303` (not released), then `104`
 (no JSON object, or no known field) and `201` (a value is invalid or has the wrong type) and `402` (storing the change failed; nothing changed). `203` does
 not apply, the request carries no `settingsRevision`.
 
@@ -1583,7 +1583,7 @@ position already in the requested state is not an error and not a change.
   splits the request and uses the `settingsRevision` of each response for the
   next one.
 
-**Errors:** `302` (unconfigured), `303` (not released), `104` (no JSON object,
+**Errors:** `301` (a photo upload is open, §9.18) first, then `302` (unconfigured), `303` (not released), `104` (no JSON object,
 `settingsRevision` missing, no list, all lists empty, or a list that is not made of whole
 numbers), `203` (outdated revision), `201` (an index outside the layout, on a
 position that does not exist, or twice) and `402` (storing the change failed; nothing changed). `203` is checked before `201`: a stale layout is the likelier cause.
