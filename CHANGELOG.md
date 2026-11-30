@@ -62,6 +62,11 @@ working. Not yet implemented by firmware or app.
   characters (§3), `setLeds` without payload (§9.7), `xferBegin` with
   `offset = size` (§6.4), abort reason `readError` (§9.15), disconnect reason
   `setupMode` (§9.6), `105` timing (§4.6), timeouts of the new messages (§8.4).
+* New messages for the wall photo upload: `0x34 photoBegin`, `0x35 photoChunk`,
+  `0x36 photoEnd`, with their errors and the fixtures `uploadPhoto.jpg` and
+  `uploadPreview.jpg`.  Requires the `configure` capability.
+* Route states missing (red) and possibly outdated (orange) are named in §5.4.
+* Further clarifications in `PROTOCOL.md`; see the diff of this commit.
 * `fixtures/`: 16 new files and `layout.holdEmpty.json`, three new
   `derived/route-warnings/` cases, `configure` in `describe`.
-  `tools/generate_fixtures.py` checks them (59 checks).
+  `tools/generate_fixtures.py` checks them (65 checks).

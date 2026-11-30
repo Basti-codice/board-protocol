@@ -16,7 +16,7 @@ then reads the files back and checks them. It prints one line per check and
 exits with 1 if a check fails.
 
 **The committed files are authoritative.** The script writes byte-identical
-files on every run. The one exception is the two PNG files in `resources/`:
+files on every run. The one exception is the two PNG files `photo.png` and `photoPreview.png` in `resources/`:
 their image data is compressed with zlib, and another zlib version may produce
 different (equally valid) bytes. If that happens on your machine, keep the
 committed files. Tests read the files and never regenerate them.
@@ -65,7 +65,7 @@ Example: `0x10-setLeds.staleSettings.error.json` is the payload of an error
 
 **Binary files** always have an annotated hex dump next to them:
 `<name>.hexdump.txt`. In `frames/` there is one `message.hexdump.txt` per
-message and no dump per packet. The PNG files have no dump.
+message and no dump per packet. The PNG and JPEG files have no dump.
 
 ### Hex dump format
 
@@ -139,6 +139,8 @@ Board values used throughout:
 | `layout.holdEmpty.json` | like `layout.holdChanges.json` plus the field `holdPresent` (§5.1): 1 everywhere, 0 at c6 r2 (index 30). The position and LED 30 **stay**, only the hold is gone. `holdChanges` there stays 4. Used only by `derived/route-warnings/`. The other three layouts have no `holdPresent`, which means "every position holds a hold". |
 | `photoPreview.png` | 32 × 39 px |
 | `photo.png` | 160 × 196 px |
+| `uploadPreview.jpg` | 160 × 196 px, the preview of the photo upload (§9.18) |
+| `uploadPhoto.jpg` | 640 × 784 px, the photo of the photo upload |
 
 The layout files are JSON as in §5.1. For readability, each of the three grid
 arrays has one grid row per line. `size` and `sha256` always refer to the exact
@@ -148,6 +150,11 @@ transfers.
 The PNGs are 8-bit RGB images in one colour, `#808080`, with `mime` =
 `image/png`. `getSettings.photo` and the `xferBegin` response carry their real
 size and SHA-256.
+
+The two JPEGs are baseline, grey (128), one component; the script writes them with the
+standard library (every 8 × 8 block is two bits), so they are byte-identical on every
+machine. They are not the photo of `getSettings`: they are a new photo to be uploaded.
+The board stores the preview first in the stream, the photo directly after it (§9.18).
 
 ---
 
@@ -179,6 +186,9 @@ board (3.1).
 | `0x30-xferBegin.*.json` | resource `photo`, `chunkSize` 234 (= MTU 247 − 13, §6.2), `transferId` 3, real size and sha256 of `resources/photo.png` |
 | `0x30-xferBegin.atEnd.request.json` | `offset` = size of `photo.png`: valid, the board answers as for `xferBegin.response.json` and sends `xferEnd` without a chunk (§6.4) |
 | `0x31-xferChunk.event.bin` | the first chunk of that transfer: transferId 3, offset 0, the first 234 bytes of `photo.png` |
+| `0x34-photoBegin.request.json`, `.response.json` | upload of `resources/uploadPreview.jpg` and `uploadPhoto.jpg` with their real sizes and sha256; `chunkSize` 234, `uploadId` 2, `window` 4 (§9.18). `.tooLarge` (`201`): `photo.size` above 300 KiB |
+| `0x35-photoChunk.request.bin` | the first chunk of that upload: uploadId 2, offset 0, the first 234 bytes of the stream (preview, then photo). `.response.json`: `received` 234. `.gap` (`201`): a chunk at offset 702 where 468 was expected |
+| `0x36-photoEnd.*` | `request` {uploadId 2}; `response` `settingsRevision` 13 (12 + 1, the photo changed). `.sha256Mismatch` (`201`) |
 
 No route in any fixture has `angle`, because the reference wall has
 `angleAdjustable: false`. This includes `syncIndex` and `getRoutes`.
@@ -235,8 +245,9 @@ same situation. They fit the same board but are not steps of the story:
 * `0x03-getSettings.unconfigured.response.json`;
 * `0x20-syncIndex.reset.response.json`;
 * `0x33-xferAbort.event.json` and `0x33-xferAbort.readError.event.json`, instead of `xferEnd`;
+* `0x33-xferAbort.upload.event.json`: the board ends the upload (`uploadId`, reason `locked`);
 * `0x06-disconnecting.setupMode.event.json`;
-* the new files of 1.2 (`setSettings`, `setHolds`, the new error files, `noPayload`, `noToken`, `atEnd`): each shows one request with its answer, not a step of the story. Revisions 12 → 13 and 5 → 6 follow the board as it is before the story.
+* the new files of 1.2 (`setSettings`, `setHolds`, the photo upload, the new error files, `noPayload`, `noToken`, `atEnd`): each shows one request with its answer, not a step of the story. Revisions 12 → 13 and 5 → 6 follow the board as it is before the story.
 
 `layout.holdRemoved.json` shows the wall as it would be if the hold at c6 r2
 were removed. It is not the board's layout and is used only by
@@ -479,7 +490,7 @@ The script checks, among other things:
   * the snake chain;
   * the relation between the four layouts (`holdEmpty` is `holdChanges` plus `holdPresent`).
 * **Resources:**
-  * the PNGs are valid;
+  * the PNGs and the two upload JPEGs are valid;
   * sizes and hashes in `getSettings` and `xferBegin` are the real ones.
 * **setLeds:**
   * every `setLeds` payload is exactly 7 + 3 × 108 = 331 bytes;
@@ -492,6 +503,7 @@ The script checks, among other things:
 * **Messages:**
   * `syncIndex` ordering and flags, and that the continuation of a reset starts at the `rev` of the last reset entry;
   * `setSettings` and `setHolds`: fields and limits, revisions one above the board's, indices inside the layout;
+  * the photo upload: sizes and hashes of the two JPEGs, limits of §9.18, uploadId and first chunk match `photoBegin`;
   * `getRoutes` against `maxBatch`;
   * `wallSeq` and the linked wall state;
   * error file names and code coverage.

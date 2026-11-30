@@ -7,7 +7,7 @@ of DIY LED climbing walls.
 |---|---|
 | **protocolVersion** | 1 |
 | **Document status** | 1.2, not yet implemented (changes to 1.1 are listed in `CHANGELOG.md`) |
-| **Date** | 2026-11-29 |
+| **Date** | 2026-11-30 |
 
 This document is the **single source of truth for the interface**. App and
 controller are both built against it and tested against the files in
@@ -70,8 +70,8 @@ addition contradicts one of them, the addition is wrong, not the rule.
 
 | Data | Changed by | Over BLE |
 |---|---|---|
-| Wall setup: LED count and pin, colour order, current limits, wall size, layout geometry (`cols`, `rows`, `face`, `positions`, `ledMap`), photo | controller menu (admin, at the controller) | read-only |
-| Usage settings: colours, name, timeouts, hold present / hold changed (`holdPresent`, `holdChanges`) | the controller menu, or any connected app **after a button release at the controller**; the app only on boards with capability `configure` (§7.2) | read and write |
+| Wall setup: LED count and pin, colour order, current limits, wall size, layout geometry (`cols`, `rows`, `face`, `positions`, `ledMap`), first photo | controller menu (admin, at the controller) | read-only |
+| Usage settings: colours, name, timeouts, hold present / hold changed (`holdPresent`, `holdChanges`), replacing the photo | the controller menu, or any connected app **after a button release at the controller**; the app only on boards with capability `configure` (§7.2) | read and write |
 | Routes stored on the board | any connected app | read and write |
 | LED frame, brightness | any connected app, the last input wins | write |
 
@@ -81,9 +81,9 @@ it. Keeping every write path for it in the controller menu means no app can
 break a wall's configuration.
 
 **Why usage settings can be written:** they change while the wall is in use (a
-hold is replaced, a colour is changed) and must not need the controller's Wi-Fi
+hold is replaced, a colour is changed, a new photo of the wall is taken) and must not need the controller's Wi-Fi
 menu. A button release at the controller keeps this to someone standing at the
-wall. The messages are listed in §9 (`setSettings`, §9.16, and `setHolds`, §9.17).
+wall. The messages are listed in §9 (`setSettings`, §9.16, `setHolds`, §9.17, and the photo upload, §9.18).
 
 **The board as an exchange.** Routes stored on the board are a shared pool
 ("community routes") that every connected app can browse, display, edit and add
@@ -446,8 +446,8 @@ to mark feet there. Removing an LED later must not make stored routes invalid
 
 `settingsRevision` counts every change to the settings, the layout, the photo
 and the state of the holds, whether it was made in the controller menu or by an
-app (`setSettings`, §9.16, `setHolds`, §9.17). A `setSettings` or `setHolds` that
-changes nothing does not count; saving in the controller menu always counts.
+app (`setSettings`, §9.16, `setHolds`, §9.17, photo upload, §9.18). A `setSettings`,
+`setHolds` or photo upload that changes nothing does not count; saving in the controller menu always counts.
 
 If the app computes a frame with an outdated `ledMap`, the wrong holds light up,
 and the board cannot notice, because it only sees indices. Therefore every
@@ -460,8 +460,8 @@ changes, the board switches all LEDs off (wall state `none`, §9.4) and sends
 `wallChanged` to all connections. A frame computed with the old settings could
 show wrong holds or colours, and the board cannot recompute it (principle 2).
 **One exception:** a `setSettings` that changes only `name`, `idleTimeoutS` or
-`ledsOffAfterS` leaves the wall as it is, because none of them changes what a
-frame shows. `settingsRevision` still increases, so a `setLeds` computed before
+`ledsOffAfterS`, and a photo replacement (§9.18), leave the wall as it is, because
+none of them changes what a frame shows. `settingsRevision` still increases, so a `setLeds` computed before
 is answered `203` and the app sends it again. The last route of the button is
 discarded too, because it is bound to `settingsRevision` (principle 4).
 
@@ -517,8 +517,15 @@ The board can hold a photo of the wall in two sizes:
 | `photo` | full resolution |
 
 Both show exactly the wall face, rectified and cropped in the controller menu,
-so `positions` apply to them directly. The photo is set only in the controller
-menu, always together with the positions; over BLE it is read-only.
+so `positions` apply to them directly. The **first** photo is set in the controller
+menu, together with the positions; rectifying it and cropping it to the wall face
+happen there. Later, an app can **replace** the photo (§9.18) after a button
+release at the controller: when a hold changes, the wall needs a new photo. The
+app rectifies and crops the new photo to the same wall face (`face`, §5.1) before
+uploading, so `positions` still fit. The board checks only that the files are
+valid JPEG within the size limits (§9.18), never the aspect ratio or the
+content. Replacing the photo does not change `positions` or `holdsRevision` and
+marks no route (§5.4).
 
 **Why a preview:** on the first connection the app can show the wall within one
 or two seconds while the full photo loads in the background.
@@ -527,8 +534,9 @@ or two seconds while the full photo loads in the background.
 
 ## 6. Transfers
 
-For resources that do not fit into one message. V1 has only **downloads**
-(board → app); the mechanism is generic.
+For resources that do not fit into one message. The messages `0x30`–`0x33` are
+**downloads** (board → app); the mechanism is generic. The one upload V1 has, the
+photo (§9.18), has its own messages and reuses the chunk format of §6.3.
 
 | Resource | Format |
 |---|---|
@@ -598,7 +606,7 @@ The offset lets the app detect a gap and put each chunk in the right place. The
 * **Stall:** if no chunk arrives for 5 s, the app sends `xferAbort` and may
   resume.
 * **Resource changes:** if the resource is replaced during a transfer (for
-  example a new photo in the controller menu), the board ends the transfer with
+  example a new photo from the controller menu or an upload, §9.18), the board ends the transfer with
   `xferAbort`, reason `resourceChanged`. A `statusChanged` follows.
 * `xferAbort` (event, both directions) ends a transfer at once, without an
   answer.
@@ -612,10 +620,11 @@ present (no photo stored) → `202 notFound` · `offset` beyond `size` →
 `offset` equal to `size` is valid: the board answers and sends `xferEnd` at once,
 without a chunk.
 
-**Why no acknowledgements:** uploads are not part of V1. For downloads the phone
-is the fast side, BLE delivers in order, and the offset check plus the SHA-256
-catch everything else. This removes windows, acknowledgements and their
-timeouts from both sides.
+**Why no acknowledgements:** for downloads the phone is the fast side, BLE
+delivers in order, and the offset check plus the SHA-256 catch everything else.
+This removes windows, acknowledgements and their timeouts from both sides. The
+photo upload (§9.18) is the other way round: there the board is the slow side
+(it writes to storage), so every chunk is a request with an answer.
 
 ---
 
@@ -675,7 +684,7 @@ V1 defines:
 | `leds` | `setLeds`, `setBrightness`, wall state, `wallChanged` |
 | `routes` | route storage: `syncIndex`, `getRoutes`, `saveRoute`, `updateRoute`, `deleteRoute` |
 | `photo` | the board can store a photo (`photoPreview`, `photo`) |
-| `configure` | usage settings can be written over BLE after a button release at the controller: `setSettings` (§9.16), `setHolds` (§9.17) |
+| `configure` | usage settings can be written over BLE after a button release at the controller: `setSettings` (§9.16), `setHolds` (§9.17); together with `photo` also replacing the photo (§9.18) |
 
 Reserved for later, named here so they are not assigned twice: `sensors`,
 `animations`, `stream`, `localPlayback`, `ota`, `bulkChannel`, `auth`,
@@ -746,12 +755,12 @@ The hundreds digit tells the app what to do, even for a code it does not know.
  206  unauthorized         reserved for the capability auth, not used in V1
 
 3xx  State
- 301  busy                 a transfer is already running on this connection
+ 301  busy                 a transfer is already running on this connection, or a photo upload is open (§9.18)
  302  notConfigured        the board has no configuration yet
  303  locked               writing usage settings is not released at the controller (§9)
 
 4xx  Storage
- 401  storageFull          no space left for this route
+ 401  storageFull          no space left for this route or photo
 ```
 
 New codes are additions within a range and do not increase `protocolVersion`.
@@ -761,8 +770,9 @@ New codes are additions within a range and do not increase `protocolVersion`.
 | What | Value | Who |
 |---|---|---|
 | Gap between packets of one message | 1 s | both (§4.6) |
-| Answer to a request | 3 s until its first packet arrives; 10 s for `saveRoute`, `updateRoute`, `deleteRoute`, `setSettings` and `setHolds`, because they write to storage | app: the request counts as failed and the app closes the connection |
+| Answer to a request | 3 s until its first packet arrives; 10 s for `saveRoute`, `updateRoute`, `deleteRoute`, `setSettings`, `setHolds`, `photoBegin`, `photoChunk` and `photoEnd`, because they write to storage | app: the request counts as failed and the app closes the connection |
 | Gap between transfer chunks | 5 s | app (§6.4) |
+| Gap between upload requests | 10 s | board (§9.18) |
 | Idle connection | `idleTimeoutS` from the settings | board (§9.6) |
 
 A request's timeout starts once the answers to all earlier requests of the same
@@ -799,6 +809,12 @@ repeating cannot do harm:
   the same token. The board checks in this order, as far as the message has the
   check: known token (remembered answer), `302`, `104`, `202`, `205`, `201`,
   `401`.
+* **Photo upload** (§9.18): the requests of an upload are not repeated. A missing
+  answer closes the connection (§8.4), and the board discards the upload with
+  it. After reconnecting, the app compares the photo's `sha256` in `getSettings`
+  with the one it sent; if the upload did not take effect, it starts again with
+  `photoBegin`. An upload of the photo that is already stored changes nothing
+  (§9.18), so starting again is always safe.
 * **Never repeated unchanged:** requests that failed with `1xx`, `2xx` or
   `4xx`. (`203` and `205` lead to a changed request, see below.)
 
@@ -813,8 +829,8 @@ restart between saving and answering has the same effect.
 * `203 staleSettings`: reload what changed, recompute, send again, without
   asking the user.
 * `205 conflict`: the user decides (§9.13).
-* `301 busy`: wait for the running transfer to finish, then try again.
-* `303 locked`: nothing was changed. The app tells the user to release writing at the controller and, once the user confirms, sends the same request again.
+* `301 busy`: wait for the running transfer or upload to finish, then try again.
+* `303 locked`: nothing was changed (a running photo upload is discarded). The app tells the user to release writing at the controller and, once the user confirms, sends the same request again.
 
 ---
 
@@ -854,6 +870,9 @@ restart between saving and answering has the same effect.
 | `0x31` | `xferChunk` | event | board → app | – |
 | `0x32` | `xferEnd` | event | board → app | – |
 | `0x33` | `xferAbort` | event | both | – |
+| `0x34` | `photoBegin` | request / response | app → board | `configure` and `photo` |
+| `0x35` | `photoChunk` | request / response | app → board | `configure` and `photo` |
+| `0x36` | `photoEnd` | request / response | app → board | `configure` and `photo` |
 
 **General rules**
 
@@ -940,11 +959,11 @@ update. Once per session.
 ### 9.3 `0x03` getSettings
 
 How the wall is built and used. The wall setup (LED count and pin, colour order,
-current limits, layout geometry, photo) changes only in the controller menu and is
+current limits, layout geometry, first photo) changes only in the controller menu and is
 **read-only over BLE**. On boards with capability `configure` (§7.2) a subset of
 usage settings can be written with `setSettings` (§9.16): `name`, `roles`,
-`idleTimeoutS` and `ledsOffAfterS`, and the state of the holds with `setHolds`
-(§9.17).
+`idleTimeoutS` and `ledsOffAfterS`, the state of the holds with `setHolds`
+(§9.17), and the photo with the photo upload (§9.18).
 
 **Request:** empty
 
@@ -1457,13 +1476,19 @@ Sequence and rules: §6. The payloads:
 Reasons in V1: `userCancelled`, `gap`, `resourceChanged`, `readError` (the board
 could not read the resource). Unknown reasons are treated like any other abort.
 
+For a **photo upload** (§9.18) the event carries `uploadId` instead of
+`transferId`; the app sends it with `userCancelled`, the board with `locked`
+(the release at the controller ended) or `stalled` (no request of the upload for
+10 s).
+
 ---
 
 ### 9.16 `0x07` setSettings
 
 Changes usage settings: values that may change while the wall is in use. The
 wall setup (LED count and pin, colour order, current limits, wall size, layout,
-photo) cannot be changed over BLE (§1). Capability `configure`; needs the
+first photo) cannot be changed over BLE (§1); replacing the photo has its own
+messages (§9.18). Capability `configure`; needs the
 release at the controller (§9, write protection).
 
 **Request**
@@ -1561,6 +1586,129 @@ position already in the requested state is not an error and not a change.
 `settingsRevision` missing, no list, all lists empty, or a list that is not made of whole
 numbers), `203` (outdated revision), `201` (an index outside the layout, on a
 position that does not exist, or twice). `203` is checked before `201`: a stale layout is the likelier cause.
+
+---
+
+### 9.18 `0x34`–`0x36` Photo upload
+
+Replaces the photo of the wall: the app uploads a new photo and its preview
+together. Capabilities `configure` and `photo`; needs the release at the
+controller (§9, write protection). It also stores the first photo on a board that
+has none. The app has already rectified and cropped the picture to the wall face
+(§5.5).
+
+```
+App                                                     Board
+photoBegin  request {preview, photo, mime, chunkSize} ──▶
+            ◀── response {uploadId, chunkSize, window}
+photoChunk  request (binary, §6.3 format)              ──▶   repeated
+            ◀── response {received}
+photoEnd    request {uploadId}                         ──▶
+            ◀── response {settingsRevision}
+```
+
+The upload is **one stream**: the bytes of the preview, directly followed by the
+bytes of the photo. `offset` counts across both, so the first byte of the photo is
+at `offset = preview.size`.
+
+**`photoBegin` request**
+```json
+{
+  "preview": { "size": 21480, "sha256": "…" },
+  "photo": { "size": 301226, "sha256": "…" },
+  "mime": "image/jpeg",
+  "chunkSize": 234
+}
+```
+
+| Field | Rule |
+|---|---|
+| `mime` | `image/jpeg`; anything else is `204` |
+| `preview.size` | 1 to 24 576 (24 KiB) |
+| `photo.size` | 1 to 307 200 (300 KiB) |
+| `sha256` | 64 lowercase hex digits, over the bytes of that file |
+| `chunkSize` | as proposed in `xferBegin` (§6.2); the board confirms or lowers it |
+
+**`photoBegin` response**
+```json
+{ "uploadId": 2, "chunkSize": 234, "window": 4 }
+```
+
+`uploadId` (1 to 255) names the upload. The `chunkSize` of the response applies.
+`window` is the number of `photoChunk` requests the app may have unanswered at the
+same time (at least 1); the board decides it from its memory.
+
+**`photoChunk` request:** binary payload in the format of §6.3 (`uploadId` for
+`transferId`, then `offset`, then data). Each chunk starts exactly where the
+previous one ended, has 1 to `chunkSize` data bytes, and does not run past the end
+of the stream.
+
+**`photoChunk` response**
+```json
+{ "received": 468 }
+```
+
+`received` is the number of bytes of the stream the board has accepted so far,
+this chunk included. Answers come in order (§4.5).
+
+**`photoEnd` request**
+```json
+{ "uploadId": 2 }
+```
+
+The board then checks that all bytes have arrived, the SHA-256 of both files, that
+both are valid JPEG (the pixel size is read from the file header) and that the
+preview is 160 to 480 px wide. It does **not** check the aspect ratio or what the
+picture shows.
+
+**`photoEnd` response**
+```json
+{ "settingsRevision": 13 }
+```
+
+**Rules**
+
+* **All or nothing:** the stored photo and preview are replaced together, in one
+  step before the answer. After a power loss the old pair or the new pair exists,
+  never a mix. Until then the old photo stays.
+* **Effect:** `settingsRevision` increases (§5.3) and the board sends
+  `statusChanged` to all connections; apps reload `getSettings` and the photo.
+  The wall is not switched off. `layout`, `positions`, `holdsRevision` and routes
+  do not change. A photo or resource download running on another connection ends
+  with `xferAbort`, reason `resourceChanged` (§6.4).
+* **Nothing changes** if both files are byte-identical to the stored ones:
+  `settingsRevision` stays and the response carries the current value.
+* **One upload at a time** on the whole board: `photoBegin` while another upload is
+  open is `301`. A running download on the same or another connection is no
+  obstacle.
+* **`photoEnd` ends the upload**, with success or an error. After an error nothing
+  was changed and the app starts again with `photoBegin`.
+* **The release is checked** on every request of the upload. If it ended,
+  the request is answered `303` and the upload is discarded.
+* **The board discards the upload** when the connection closes, when the app sends
+  `xferAbort` with `userCancelled`, when the release ends (it sends `xferAbort`
+  with `locked`) or when no request of the upload arrived for 10 s (`stalled`).
+  There is no resuming: after a reconnect the app starts again with `photoBegin`.
+* **Space:** `photoBegin` is `401` if the board cannot hold the new files next to the
+  old ones.
+
+**Errors**
+
+| Message | Codes, in the order the board checks them |
+|---|---|
+| `photoBegin` | `302`, `303`, `104` (no JSON object or a field missing), `204` (`mime`), `201` (a size or hash out of range, `chunkSize` below 1), `301`, `401` |
+| `photoChunk` | `302`, `303`, `104` (not binary or shorter than 6 bytes), `202` (no such upload), `201` (the offset does not continue, no data, more than `chunkSize`, or beyond the end of the stream; the chunk is ignored, the upload stays open) |
+| `photoEnd` | `302`, `303`, `104`, `202` (no such upload), `201` (bytes missing, SHA-256 differs, not a valid JPEG, preview width outside 160 to 480) |
+
+**Why every chunk is a request:** the board writes to storage, which is slower and
+less predictable than the radio. With an answer per chunk and a `window`, the
+board sets the speed without a second flow-control mechanism, and the app always
+knows what has arrived. A failure cannot corrupt the stored photo, because
+nothing replaces it before `photoEnd`.
+
+**Why one stream and no resuming:** a photo is at most 330 KiB. After a lost
+connection starting again costs less than the state that resuming needs on both
+sides.
 
 ---
 
@@ -1668,8 +1816,7 @@ none requires a new `protocolVersion`.
 | Ascent counters per route | capability `ascents` |
 | Second channel pair for bulk data | capability `bulkChannel` |
 | Firmware update over BLE | not planned: the controller has no over-the-air update and is updated over USB (a browser page using WebSerial is planned); the name `ota` stays reserved |
-| Uploading the photo over BLE | not planned: the photo is set in the controller menu |
-| Changing the wall setup over BLE | deliberately never: LED count and pin, colour order, current limits, layout and photo belong to the controller menu. Usage settings: see capability `configure` (§7.2) |
+| Changing the wall setup over BLE | deliberately never: LED count and pin, colour order, current limits, layout and the first photo belong to the controller menu. Usage settings and replacing the photo: see capability `configure` (§7.2) |
 | Searching on the board | deliberately never: the app filters its index (§9.10) |
 
 ---
@@ -1765,6 +1912,17 @@ fixtures/
   0x31-xferChunk.event.hexdump.txt
   0x32-xferEnd.event.json
   0x33-xferAbort.event.json
+  0x33-xferAbort.upload.event.json
+  0x34-photoBegin.request.json
+  0x34-photoBegin.response.json
+  0x34-photoBegin.tooLarge.error.json
+  0x35-photoChunk.request.bin
+  0x35-photoChunk.request.hexdump.txt
+  0x35-photoChunk.response.json
+  0x35-photoChunk.gap.error.json
+  0x36-photoEnd.request.json
+  0x36-photoEnd.response.json
+  0x36-photoEnd.sha256Mismatch.error.json
   0x33-xferAbort.readError.event.json
   errors/                               one error per V1 code not covered above
                                         (a case in the list above may repeat a code),
@@ -1778,6 +1936,8 @@ fixtures/
                                         but holdPresent = 0 (§5.1)
     photoPreview.png                    32 × 39 px
     photo.png                           160 × 196 px
+    uploadPreview.jpg                   160 × 196 px, valid JPEG; the preview of the photo upload (§9.18)
+    uploadPhoto.jpg                     640 × 784 px, valid JPEG; the photo of the photo upload
   derived/
     route-to-frame/                     route + layout + roles → expected setLeds payload
     route-warnings/                     route + layout → expected outdated / missing holds
@@ -1841,4 +2001,5 @@ not.
 | Route change time | How long a route change takes on nearly full storage, including the token (§8.5), has to be measured. It must stay below the 10 s of §8.4. |
 | `maxMessage = 4096` in the examples | Has to be checked against the real memory use of JSON handling on the controller. According to the fixtures, the largest possible route message is about 3 350 bytes: `saveRoute` or `updateRoute` with `maxRouteHolds` holds and every field at its limit, as compact JSON (`tools/generate_fixtures.py`). |
 | Download speed | A full photo of about 300 KB has to be measured on real hardware. If it is too slow: `bulkChannel` (§11). |
+| Upload speed | A photo upload (§9.18, up to about 330 KiB with `window` chunks in flight) has to be measured on real hardware; 15 to 30 s is an estimate, not a measurement. If it is too slow: `bulkChannel` (§11). |
 | `companyId` | `0xFFFF` is a placeholder until a registered company ID exists. Changing it only affects the optional scan data (§2.3). |

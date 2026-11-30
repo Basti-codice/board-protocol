@@ -74,6 +74,15 @@ CHUNK_SIZE = min(MAX_CHUNK, XFER_MTU - 3 - 5 - 5)    # §6.2: 234
 
 FRAME_MTUS = (23, 247)
 
+# Photo upload (§9.18): JPEG files, independent of the PNG resources above.
+UPLOAD_ID = 2
+UPLOAD_WINDOW = 4
+UPLOAD_PREVIEW_PX = (160, 196)
+UPLOAD_PHOTO_PX = (640, 784)
+MIME_JPEG = "image/jpeg"
+MAX_UPLOAD_PREVIEW = 24 * 1024
+MAX_UPLOAD_PHOTO = 300 * 1024
+
 FONT_GRADES = [
     "4", "4+", "5", "5+", "6A", "6A+", "6B", "6B+", "6C", "6C+", "7A", "7A+",
     "7B", "7B+", "7C", "7C+", "8A", "8A+", "8B", "8B+", "8C", "8C+", "9A",
@@ -115,7 +124,7 @@ TYPE_NAMES = {
     0x11: "setBrightness", 0x12: "wallChanged", 0x20: "syncIndex",
     0x21: "getRoutes", 0x22: "saveRoute", 0x23: "updateRoute",
     0x24: "deleteRoute", 0x30: "xferBegin", 0x31: "xferChunk", 0x32: "xferEnd",
-    0x33: "xferAbort",
+    0x33: "xferAbort", 0x34: "photoBegin", 0x35: "photoChunk", 0x36: "photoEnd",
 }
 
 # ---------------------------------------------------------------------------
@@ -250,6 +259,46 @@ def png(width, height, rgb):
             + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw, 9))
             + chunk(b"IEND", b""))
+
+
+def gray_jpeg(width, height):
+    """Baseline JPEG, one colour (grey 128), standard library only. Every 8 x 8
+    block has DC difference 0 and no AC coefficient. Both Huffman tables hold a
+    single code, '0': for DC category 0 and for AC end-of-block, so a block is
+    the two bits '00'."""
+    def seg(marker, body):
+        return b"\xff" + bytes([marker]) + struct.pack(">H", len(body) + 2) + body
+
+    blocks = ((width + 7) // 8) * ((height + 7) // 8)
+    bits = "00" * blocks
+    bits += "1" * (-len(bits) % 8)
+    scan = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8)).replace(b"\xff", b"\xff\x00")
+    return (b"\xff\xd8"
+            + seg(0xDB, b"\x00" + bytes([1] * 64))
+            + seg(0xC0, struct.pack(">BHHB", 8, height, width, 1) + bytes([1, 0x11, 0]))
+            + seg(0xC4, bytes([0x00, 1]) + bytes(15) + bytes([0]))
+            + seg(0xC4, bytes([0x10, 1]) + bytes(15) + bytes([0]))
+            + seg(0xDA, bytes([1, 1, 0x00, 0, 63, 0]))
+            + scan + b"\xff\xd9")
+
+
+def jpeg_info(data):
+    """Pixel size of a baseline JPEG; raises AssertionError if the structure is off."""
+    assert data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9", "SOI / EOI"
+    pos, size = 2, None
+    while True:
+        assert data[pos] == 0xFF, "marker"
+        marker = data[pos + 1]
+        length, = struct.unpack_from(">H", data, pos + 2)
+        if marker == 0xC0:
+            precision, h, w, comps = struct.unpack_from(">BHHB", data, pos + 4)
+            assert (precision, comps) == (8, 1), "SOF0"
+            size = (w, h)
+        pos += 2 + length
+        if marker == 0xDA:
+            break
+    assert size is not None, "no SOF0 before SOS"
+    return size
 
 
 # ---------------------------------------------------------------------------
@@ -546,6 +595,15 @@ def setleds_fields(payload, layout, settings):
     return fields
 
 
+def upload_chunk_fields(payload):
+    upload_id, offset = struct.unpack_from("<BI", payload)
+    return [
+        (payload[0:1], f"uploadId = {upload_id}", False),
+        (payload[1:5], f"offset = {offset} (uint32 LE), over preview + photo", False),
+        (payload[5:], f"data, {len(payload) - 5} bytes", True),
+    ]
+
+
 def chunk_fields(payload):
     transfer_id, offset = struct.unpack_from("<BI", payload)
     return [
@@ -599,6 +657,12 @@ def generate():
     photo = png(*PHOTO_PX, PHOTO_RGB)
     write(files, "resources/photoPreview.png", preview)
     write(files, "resources/photo.png", photo)
+    up_preview = gray_jpeg(*UPLOAD_PREVIEW_PX)
+    up_photo = gray_jpeg(*UPLOAD_PHOTO_PX)
+    write(files, "resources/uploadPreview.jpg", up_preview)
+    write(files, "resources/uploadPhoto.jpg", up_photo)
+    up_stream = up_preview + up_photo
+    upload_chunk = bytes([UPLOAD_ID]) + struct.pack("<I", 0) + up_stream[:CHUNK_SIZE]
     current_layout = files["resources/layout.holdChanges.json"]
 
     # -- scan data (§2.3) ----------------------------------------------------
@@ -751,6 +815,23 @@ def generate():
         "0x32-xferEnd.event.json": {"transferId": TRANSFER_ID},
         "0x33-xferAbort.event.json": {"transferId": TRANSFER_ID, "reason": "resourceChanged"},
         "0x33-xferAbort.readError.event.json": {"transferId": TRANSFER_ID, "reason": "readError"},
+        "0x33-xferAbort.upload.event.json": {"uploadId": UPLOAD_ID, "reason": "locked"},
+        "0x34-photoBegin.request.json": {
+            "preview": {"size": len(up_preview), "sha256": sha256(up_preview)},
+            "photo": {"size": len(up_photo), "sha256": sha256(up_photo)},
+            "mime": MIME_JPEG, "chunkSize": CHUNK_SIZE},
+        "0x34-photoBegin.response.json": {"uploadId": UPLOAD_ID, "chunkSize": CHUNK_SIZE,
+                                          "window": UPLOAD_WINDOW},
+        "0x34-photoBegin.tooLarge.error.json": {
+            "code": 201, "message": f"photo.size 400000 above {MAX_UPLOAD_PHOTO}"},
+        "0x35-photoChunk.response.json": {"received": CHUNK_SIZE},
+        "0x35-photoChunk.gap.error.json": {
+            "code": 201,
+            "message": f"offset {3 * CHUNK_SIZE} does not continue at {2 * CHUNK_SIZE}"},
+        "0x36-photoEnd.request.json": {"uploadId": UPLOAD_ID},
+        "0x36-photoEnd.response.json": {"settingsRevision": SETTINGS_REVISION + 1},
+        "0x36-photoEnd.sha256Mismatch.error.json": {
+            "code": 201, "message": "sha256 of photo differs"},
     }
     for name, payload in messages.items():
         write(files, name, json_file(payload))
@@ -768,6 +849,14 @@ def generate():
          f"{len(chunk_payload)} bytes",
          "First chunk of resources/photo.png, transfer of 0x30-xferBegin.response.json"],
         chunk_fields(chunk_payload)))
+
+    write(files, "0x35-photoChunk.request.bin", upload_chunk)
+    write(files, "0x35-photoChunk.request.hexdump.txt", hexdump(
+        ["0x35-photoChunk.request.bin: photoChunk payload (PROTOCOL.md §9.18), "
+         f"{len(upload_chunk)} bytes",
+         "First chunk of the upload stream: resources/uploadPreview.jpg followed by",
+         "resources/uploadPhoto.jpg. Upload of 0x34-photoBegin.response.json"],
+        upload_chunk_fields(upload_chunk)))
 
     # -- errors/ (codes not in the §12 tree) ---------------------------------
     errors = [
@@ -881,6 +970,11 @@ scan/scanResponse.bin scan/scanResponse.hexdump.txt
 0x33-xferAbort.event.json resources/layout.json resources/layout.holdChanges.json resources/layout.holdEmpty.json
 grades.json
 0x04-getStatus.unconfigured.response.json 0x06-disconnecting.setupMode.event.json 0x07-setSettings.request.json 0x07-setSettings.response.json 0x07-setSettings.invalidValue.error.json 0x07-setSettings.locked.error.json 0x08-setHolds.request.json 0x08-setHolds.response.json 0x08-setHolds.staleSettings.error.json 0x08-setHolds.invalidIndex.error.json 0x10-setLeds.noPayload.error.json 0x20-syncIndex.resetContinue.request.json 0x20-syncIndex.resetContinue.response.json 0x22-saveRoute.noToken.error.json 0x30-xferBegin.atEnd.request.json 0x33-xferAbort.readError.event.json
+0x33-xferAbort.upload.event.json 0x34-photoBegin.request.json 0x34-photoBegin.response.json
+0x34-photoBegin.tooLarge.error.json 0x35-photoChunk.request.bin 0x35-photoChunk.request.hexdump.txt
+0x35-photoChunk.response.json 0x35-photoChunk.gap.error.json 0x36-photoEnd.request.json
+0x36-photoEnd.response.json 0x36-photoEnd.sha256Mismatch.error.json
+resources/uploadPreview.jpg resources/uploadPhoto.jpg
 """.split()
 
 ROUTE_KEYS = ["routeId", "rev", "name", "grade", "setter", "description", "createdAt",
@@ -1376,6 +1470,50 @@ def run_checks(files):
              load("0x33-xferAbort.readError.event.json")["reason"] == "readError"
              and load("0x06-disconnecting.setupMode.event.json") == {"reason": "setupMode"}
              and "configure" in load("0x02-describe.response.json")["capabilities"])
+    # -- photo upload (§9.18) --
+    up_prev = disk["resources/uploadPreview.jpg"]
+    up_ph = disk["resources/uploadPhoto.jpg"]
+    try:
+        up_dims = (jpeg_info(up_prev), jpeg_info(up_ph))
+        ck.check("upload JPEGs valid (SOI, SOF0, SOS, EOI), 160x196 and 640x784",
+                 up_dims == (UPLOAD_PREVIEW_PX, UPLOAD_PHOTO_PX), str(up_dims))
+    except AssertionError as e:
+        ck.check("upload JPEGs valid", False, str(e))
+        up_dims = ((0, 0), (0, 0))
+    pb = load("0x34-photoBegin.request.json")
+    pbr = load("0x34-photoBegin.response.json")
+    ck.check("photoBegin: sizes and sha256 = the two JPEGs, mime image/jpeg, sizes within 24 KiB / "
+             "300 KiB, preview 160 to 480 px wide, chunkSize = min(maxChunk, 247-13)",
+             pb["preview"] == {"size": len(up_prev), "sha256": sha256(up_prev)}
+             and pb["photo"] == {"size": len(up_ph), "sha256": sha256(up_ph)}
+             and pb["mime"] == MIME_JPEG
+             and 0 < len(up_prev) <= MAX_UPLOAD_PREVIEW and 0 < len(up_ph) <= MAX_UPLOAD_PHOTO
+             and 160 <= up_dims[0][0] <= 480
+             and pb["chunkSize"] == pbr["chunkSize"] == min(MAX_CHUNK, XFER_MTU - 13)
+             and set(pb) == {"preview", "photo", "mime", "chunkSize"})
+    ck.check("photoBegin response: uploadId 1..255, window at least 1",
+             1 <= pbr["uploadId"] <= 255 and pbr["window"] >= 1
+             and set(pbr) == {"uploadId", "chunkSize", "window"})
+    uc = disk["0x35-photoChunk.request.bin"]
+    u_id, u_off = struct.unpack_from("<BI", uc)
+    ucr = load("0x35-photoChunk.response.json")
+    ck.check("photoChunk: uploadId from photoBegin, offset 0, data = first chunkSize bytes of "
+             "preview + photo, response received = bytes so far",
+             u_id == pbr["uploadId"] and u_off == 0
+             and uc[5:] == (up_prev + up_ph)[:pbr["chunkSize"]]
+             and len(uc) - 5 == pbr["chunkSize"] and ucr == {"received": len(uc) - 5})
+    gap = load("0x35-photoChunk.gap.error.json")
+    ck.check("photoChunk gap error: 201, message names the offset that arrived and the one expected",
+             gap["code"] == 201 and f"{3 * CHUNK_SIZE}" in gap["message"]
+             and f"{2 * CHUNK_SIZE}" in gap["message"])
+    ck.check("photoEnd: same uploadId, response settingsRevision one above the board's, "
+             "errors 201 with a message; upload abort carries uploadId and a board reason",
+             load("0x36-photoEnd.request.json") == {"uploadId": pbr["uploadId"]}
+             and load("0x36-photoEnd.response.json") == {"settingsRevision": SETTINGS_REVISION + 1}
+             and load("0x36-photoEnd.sha256Mismatch.error.json")["code"] == 201
+             and load("0x34-photoBegin.tooLarge.error.json")["code"] == 201
+             and load("0x33-xferAbort.upload.event.json")
+             == {"uploadId": pbr["uploadId"], "reason": "locked"})
     lay_e = load("resources/layout.holdEmpty.json")
     lay_c2 = load("resources/layout.holdChanges.json")
     ei = grid_index(lay_e, *REMOVED_HOLD)

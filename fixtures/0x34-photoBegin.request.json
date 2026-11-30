@@ -1,0 +1,12 @@
+{
+  "preview": {
+    "size": 265,
+    "sha256": "c77a1f4b4dc33a4919720118413dc27ea5c56e1dfd05037e22cee122ee1bfb64"
+  },
+  "photo": {
+    "size": 2100,
+    "sha256": "1096237ec729d8358631960d8b72a7e51e6da7efdab6a35ecd4f219432abb228"
+  },
+  "mime": "image/jpeg",
+  "chunkSize": 234
+}
